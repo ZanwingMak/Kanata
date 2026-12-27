@@ -37,16 +37,18 @@ public struct CachedDanmakuArchive: Codable, Sendable {
 public actor DanmakuCacheStore {
     public static let shared = DanmakuCacheStore()
 
+    private let storage: MediaStorage
     private let directoryURL: URL
     private let fileManager: FileManager
 
     /// 创建在线弹幕缓存存储，默认使用系统 Caches 目录。
-    private init() {
+    public init(storage: MediaStorage = .standard) {
+        self.storage = storage
         let fileManager = FileManager.default
         self.fileManager = fileManager
         let root = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
-        directoryURL = root.appendingPathComponent("Kanata/OnlineDanmaku", isDirectory: true)
+        directoryURL = root.appendingPathComponent(storage.isPrivate ? "Kanata/Private/OnlineDanmaku" : "Kanata/OnlineDanmaku", isDirectory: true)
     }
 
     /// 读取当前视频与候选相符的缓存，并更新最近访问时间。
@@ -57,13 +59,13 @@ public actor DanmakuCacheStore {
         let url = archiveURL(for: fingerprint)
         guard fileManager.fileExists(atPath: url.path) else { return nil }
         do {
-            var archive = try JSONDecoder().decode(CachedDanmakuArchive.self, from: Data(contentsOf: url))
+            var archive = try JSONDecoder().decode(CachedDanmakuArchive.self, from: storage.open(Data(contentsOf: url), for: url.lastPathComponent))
             guard archive.candidate.source == candidate.source,
                   archive.candidate.platformEpisodeId == candidate.platformEpisodeId else {
                 return nil
             }
             archive.lastAccessedAt = Date()
-            try JSONEncoder().encode(archive).write(to: url, options: .atomic)
+            try storage.seal(JSONEncoder().encode(archive), for: url.lastPathComponent).write(to: url, options: .atomic)
             return archive
         } catch {
             try? fileManager.removeItem(at: url)
@@ -82,7 +84,8 @@ public actor DanmakuCacheStore {
         try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let archive = CachedDanmakuArchive(candidate: candidate, items: items)
         let data = try JSONEncoder().encode(archive)
-        try data.write(to: archiveURL(for: fingerprint), options: .atomic)
+        let url = archiveURL(for: fingerprint)
+        try storage.seal(data, for: url.lastPathComponent).write(to: url, options: .atomic)
         try trim(to: maximumBytes)
     }
 
@@ -145,6 +148,6 @@ public actor DanmakuCacheStore {
 
     /// 生成只包含视频哈希与大小的安全缓存路径。
     private func archiveURL(for fingerprint: MediaFingerprint) -> URL {
-        directoryURL.appendingPathComponent("\(fingerprint.fileHash)-\(fingerprint.fileSize).json")
+        directoryURL.appendingPathComponent(storage.name("\(fingerprint.fileHash)-\(fingerprint.fileSize)") + ".json")
     }
 }

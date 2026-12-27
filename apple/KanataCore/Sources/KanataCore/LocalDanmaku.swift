@@ -317,20 +317,27 @@ private final class BilibiliXMLDelegate: NSObject, XMLParserDelegate {
     }
 }
 
-/// 按视频内容指纹把用户导入的弹幕持久化到 Application Support。
+/// 按视频内容指纹保存导入弹幕；tvOS 使用系统允许写入的缓存目录。
 public actor LocalDanmakuStore {
     public static let shared = LocalDanmakuStore()
 
+    private let storage: MediaStorage
     private let directoryURL: URL
     private let fileManager: FileManager
 
-    /// 创建本地弹幕存储，默认写入应用支持目录。
-    private init() {
+    /// 创建本地弹幕存储，tvOS 使用缓存目录，其他平台使用应用支持目录。
+    public init(storage: MediaStorage = .standard) {
+        self.storage = storage
         let fileManager = FileManager.default
         self.fileManager = fileManager
-        let root = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        #if os(tvOS)
+        let directory: FileManager.SearchPathDirectory = .cachesDirectory
+        #else
+        let directory: FileManager.SearchPathDirectory = .applicationSupportDirectory
+        #endif
+        let root = fileManager.urls(for: directory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
-        directoryURL = root.appendingPathComponent("Kanata/LocalDanmaku", isDirectory: true)
+        directoryURL = root.appendingPathComponent(storage.isPrivate ? "Kanata/Private/LocalDanmaku" : "Kanata/LocalDanmaku", isDirectory: true)
     }
 
     /// 读取指定视频已导入的本地弹幕；不存在时返回 nil。
@@ -338,7 +345,7 @@ public actor LocalDanmakuStore {
         let url = archiveURL(for: fingerprint)
         guard fileManager.fileExists(atPath: url.path) else { return nil }
         do {
-            return try JSONDecoder().decode(LocalDanmakuArchive.self, from: Data(contentsOf: url))
+            return try JSONDecoder().decode(LocalDanmakuArchive.self, from: storage.open(Data(contentsOf: url), for: url.lastPathComponent))
         } catch {
             throw LocalDanmakuError.invalidData("本地弹幕缓存损坏：\(error.localizedDescription)")
         }
@@ -350,7 +357,8 @@ public actor LocalDanmakuStore {
         let archive = LocalDanmakuArchive(fileName: fileName, items: items)
         do {
             let data = try JSONEncoder().encode(archive)
-            try data.write(to: archiveURL(for: fingerprint), options: .atomic)
+            let url = archiveURL(for: fingerprint)
+            try storage.seal(data, for: url.lastPathComponent).write(to: url, options: .atomic)
         } catch {
             throw LocalDanmakuError.invalidData("无法保存本地弹幕：\(error.localizedDescription)")
         }
@@ -390,6 +398,6 @@ public actor LocalDanmakuStore {
 
     /// 生成仅由十六进制指纹与文件大小构成的归档路径。
     private func archiveURL(for fingerprint: MediaFingerprint) -> URL {
-        directoryURL.appendingPathComponent("\(fingerprint.fileHash)-\(fingerprint.fileSize).json")
+        directoryURL.appendingPathComponent(storage.name("\(fingerprint.fileHash)-\(fingerprint.fileSize)") + ".json")
     }
 }

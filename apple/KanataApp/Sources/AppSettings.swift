@@ -22,7 +22,7 @@ final class AppSettings {
 
     /// 网关访问令牌
     var gatewayToken: String {
-        didSet { KeychainStore.setString(gatewayToken, account: KeychainAccounts.gatewayToken) }
+        didSet { KeychainStore.setString(gatewayToken, account: accountPrefix + KeychainAccounts.gatewayToken) }
     }
 
     /// B 站登录 Cookie 中的核心会话字段。
@@ -83,22 +83,22 @@ final class AppSettings {
 
     /// 用户自建的弹弹play兼容聚合服务地址，可提供更多平台的弹幕。
     var compatibleDanmakuURLString: String {
-        didSet { KeychainStore.setString(compatibleDanmakuURLString, account: KeychainAccounts.compatibleDanmakuURL) }
+        didSet { KeychainStore.setString(compatibleDanmakuURLString, account: accountPrefix + KeychainAccounts.compatibleDanmakuURL) }
     }
 
     /// 用户自己的弹弹play开放平台 AppID，仅保存在本机 Keychain。
     var dandanplayAppID: String {
-        didSet { KeychainStore.setString(dandanplayAppID, account: KeychainAccounts.dandanplayAppID) }
+        didSet { KeychainStore.setString(dandanplayAppID, account: accountPrefix + KeychainAccounts.dandanplayAppID) }
     }
 
     /// 用户自己的弹弹play开放平台 AppSecret，仅保存在本机 Keychain。
     var dandanplayAppSecret: String {
-        didSet { KeychainStore.setString(dandanplayAppSecret, account: KeychainAccounts.dandanplayAppSecret) }
+        didSet { KeychainStore.setString(dandanplayAppSecret, account: accountPrefix + KeychainAccounts.dandanplayAppSecret) }
     }
 
     /// 用户自行申请的 OpenSubtitles API Key，仅保存在当前设备 Keychain。
     var openSubtitlesAPIKey: String {
-        didSet { KeychainStore.setString(openSubtitlesAPIKey, account: KeychainAccounts.openSubtitlesAPIKey) }
+        didSet { KeychainStore.setString(openSubtitlesAPIKey, account: accountPrefix + KeychainAccounts.openSubtitlesAPIKey) }
     }
 
     /// 全局强调色主题。
@@ -121,7 +121,8 @@ final class AppSettings {
         didSet { defaults.set(onlineDanmakuCacheLimitMB, forKey: Keys.onlineDanmakuCacheLimitMB) }
     }
 
-    private let defaults: UserDefaults
+    private let defaults: MediaStorage
+    private let accountPrefix: String
     private var suppressesCloudPush = false
 
     private enum Keys {
@@ -175,79 +176,81 @@ final class AppSettings {
     }
 
     /// 从本机偏好和钥匙串恢复配置；完整功能仅恢复显式解锁状态，不因旧外观配置自动开启。
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: MediaStorage) {
+        let accountPrefix = defaults.isPrivate ? "private." : ""
+        self.accountPrefix = accountPrefix
         self.defaults = defaults
-        let hasExistingInstallation = defaults.object(forKey: Keys.visualStyleVersion) != nil
-        let fullFeatureAccessEnabled = defaults.object(forKey: Keys.fullFeatureAccessEnabled) as? Bool
-            ?? false
+        let hasExistingInstallation = (defaults.value(forKey: Keys.visualStyleVersion) as Int?) != nil
+        let fullFeatureAccessEnabled = defaults.value(forKey: Keys.fullFeatureAccessEnabled) as Bool?
+            ?? (defaults.isPrivate && UserDefaults.standard.bool(forKey: Keys.fullFeatureAccessEnabled))
         self.isFullFeatureAccessEnabled = fullFeatureAccessEnabled
         self.shouldShowFreeAppNotice = !hasExistingInstallation
-            && !defaults.bool(forKey: Keys.freeAppNoticeShown)
-        self.gatewayURLString = defaults.string(forKey: Keys.gatewayURL) ?? ""
-        let legacyGatewayToken = defaults.string(forKey: Keys.gatewayToken)
-        let storedGatewayToken = KeychainStore.string(account: KeychainAccounts.gatewayToken)
+            && defaults.value(forKey: Keys.freeAppNoticeShown) != true
+        self.gatewayURLString = defaults.value(forKey: Keys.gatewayURL) as String? ?? ""
+        let legacyGatewayToken = defaults.value(forKey: Keys.gatewayToken) as String?
+        let storedGatewayToken = KeychainStore.string(account: accountPrefix + KeychainAccounts.gatewayToken)
             ?? legacyGatewayToken
             ?? ""
         self.gatewayToken = storedGatewayToken == "87654321" ? "" : storedGatewayToken
-        let storedCredential = KeychainStore.data(account: KeychainAccounts.bilibiliCredential)
+        let storedCredential = KeychainStore.data(account: accountPrefix + KeychainAccounts.bilibiliCredential)
             .flatMap { try? JSONDecoder().decode(StoredBilibiliCredential.self, from: $0) }
         self.bilibiliSESSDATA = storedCredential?.SESSDATA ?? ""
         self.bilibiliJct = storedCredential?.biliJct ?? ""
         self.bilibiliUserID = storedCredential?.userID ?? ""
         self.bilibiliBuvid3 = storedCredential?.buvid3 ?? ""
         self.builtInBilibiliEnabled = fullFeatureAccessEnabled
-            && (defaults.object(forKey: Keys.builtInBilibiliEnabled) as? Bool ?? true)
+            && (defaults.value(forKey: Keys.builtInBilibiliEnabled) as Bool? ?? true)
         self.builtInPublicSourcesEnabled = fullFeatureAccessEnabled
-            && (defaults.object(forKey: Keys.builtInPublicSourcesEnabled) as? Bool ?? true)
+            && (defaults.value(forKey: Keys.builtInPublicSourcesEnabled) as Bool? ?? true)
         self.builtInIqiyiEnabled = fullFeatureAccessEnabled
-            && (defaults.object(forKey: Keys.builtInIqiyiEnabled) as? Bool ?? true)
+            && (defaults.value(forKey: Keys.builtInIqiyiEnabled) as Bool? ?? true)
         self.builtInQQEnabled = fullFeatureAccessEnabled
-            && (defaults.object(forKey: Keys.builtInQQEnabled) as? Bool ?? true)
+            && (defaults.value(forKey: Keys.builtInQQEnabled) as Bool? ?? true)
         self.builtInBahamutEnabled = fullFeatureAccessEnabled
-            && (defaults.object(forKey: Keys.builtInBahamutEnabled) as? Bool ?? true)
+            && (defaults.value(forKey: Keys.builtInBahamutEnabled) as Bool? ?? true)
         self.builtInAcfunEnabled = fullFeatureAccessEnabled
-            && (defaults.object(forKey: Keys.builtInAcfunEnabled) as? Bool ?? true)
+            && (defaults.value(forKey: Keys.builtInAcfunEnabled) as Bool? ?? true)
         self.builtInYoukuEnabled = fullFeatureAccessEnabled
-            && (defaults.object(forKey: Keys.builtInYoukuEnabled) as? Bool ?? true)
-        self.dandanplayAppID = KeychainStore.string(account: KeychainAccounts.dandanplayAppID) ?? ""
-        self.dandanplayAppSecret = KeychainStore.string(account: KeychainAccounts.dandanplayAppSecret) ?? ""
-        self.dandanplayChannelEnabled = defaults.object(forKey: Keys.dandanplayChannelEnabled) as? Bool ?? false
-        self.compatibleDanmakuURLString = KeychainStore.string(account: KeychainAccounts.compatibleDanmakuURL) ?? ""
-        self.openSubtitlesAPIKey = KeychainStore.string(account: KeychainAccounts.openSubtitlesAPIKey) ?? ""
+            && (defaults.value(forKey: Keys.builtInYoukuEnabled) as Bool? ?? true)
+        self.dandanplayAppID = KeychainStore.string(account: accountPrefix + KeychainAccounts.dandanplayAppID) ?? ""
+        self.dandanplayAppSecret = KeychainStore.string(account: accountPrefix + KeychainAccounts.dandanplayAppSecret) ?? ""
+        self.dandanplayChannelEnabled = defaults.value(forKey: Keys.dandanplayChannelEnabled) as Bool? ?? false
+        self.compatibleDanmakuURLString = KeychainStore.string(account: accountPrefix + KeychainAccounts.compatibleDanmakuURL) ?? ""
+        self.openSubtitlesAPIKey = KeychainStore.string(account: accountPrefix + KeychainAccounts.openSubtitlesAPIKey) ?? ""
         self.accentTheme = KanataAccentTheme(
-            rawValue: defaults.string(forKey: Keys.accentTheme) ?? ""
+            rawValue: defaults.value(forKey: Keys.accentTheme) as String? ?? ""
         ) ?? .appDefault
         self.appearance = KanataAppearance(
-            rawValue: defaults.string(forKey: Keys.appearance) ?? ""
+            rawValue: defaults.value(forKey: Keys.appearance) as String? ?? ""
         ) ?? .dark
         self.onlineDanmakuCacheLimitMB = max(
-            defaults.object(forKey: Keys.onlineDanmakuCacheLimitMB) as? Int ?? 250,
+            defaults.value(forKey: Keys.onlineDanmakuCacheLimitMB) as Int? ?? 250,
             50
         )
 
         var config = DanmakuRenderConfig()
-        let storedFontScale = defaults.object(forKey: Keys.fontScale) as? Double
+        let storedFontScale = defaults.value(forKey: Keys.fontScale) as Double?
         if let storedFontScale { config.fontScale = storedFontScale }
-        config.fontName = defaults.string(forKey: Keys.fontName)
-        if let opacity = defaults.object(forKey: Keys.opacity) as? Double { config.opacity = opacity }
-        if let area = defaults.string(forKey: Keys.displayArea),
+        config.fontName = defaults.value(forKey: Keys.fontName) as String?
+        if let opacity = defaults.value(forKey: Keys.opacity) as Double? { config.opacity = opacity }
+        if let area = defaults.value(forKey: Keys.displayArea) as String?,
            let parsed = DanmakuDisplayArea(rawValue: area) { config.displayArea = parsed }
-        if let duration = defaults.object(forKey: Keys.scrollDuration) as? Double { config.scrollDuration = duration }
-        if let enabled = defaults.object(forKey: Keys.enabled) as? Bool { config.enabled = enabled }
+        if let duration = defaults.value(forKey: Keys.scrollDuration) as Double? { config.scrollDuration = duration }
+        if let enabled = defaults.value(forKey: Keys.enabled) as Bool? { config.enabled = enabled }
         if !fullFeatureAccessEnabled { config.enabled = false }
-        if let bold = defaults.object(forKey: Keys.bold) as? Bool { config.bold = bold }
-        if let stroke = defaults.object(forKey: Keys.strokeWidth) as? Double { config.strokeWidth = stroke }
-        if let spacing = defaults.object(forKey: Keys.lineSpacing) as? Double { config.lineSpacing = spacing }
-        if let density = defaults.object(forKey: Keys.densityLimit) as? Int { config.densityLimit = density }
-        if let merge = defaults.object(forKey: Keys.mergeDuplicates) as? Bool { config.mergeDuplicates = merge }
-        if let colorful = defaults.object(forKey: Keys.blockColorful) as? Bool {
+        if let bold = defaults.value(forKey: Keys.bold) as Bool? { config.bold = bold }
+        if let stroke = defaults.value(forKey: Keys.strokeWidth) as Double? { config.strokeWidth = stroke }
+        if let spacing = defaults.value(forKey: Keys.lineSpacing) as Double? { config.lineSpacing = spacing }
+        if let density = defaults.value(forKey: Keys.densityLimit) as Int? { config.densityLimit = density }
+        if let merge = defaults.value(forKey: Keys.mergeDuplicates) as Bool? { config.mergeDuplicates = merge }
+        if let colorful = defaults.value(forKey: Keys.blockColorful) as Bool? {
             config.blockRules.blockColorful = colorful
         }
-        if let repeated = defaults.object(forKey: Keys.blockRepeated) as? Bool {
+        if let repeated = defaults.value(forKey: Keys.blockRepeated) as Bool? {
             config.blockRules.blockRepeated = repeated
         }
-        config.blockRules.keywords = defaults.stringArray(forKey: Keys.blockKeywords) ?? []
-        let storedVisualStyleVersion = defaults.integer(forKey: Keys.visualStyleVersion)
+        config.blockRules.keywords = defaults.value(forKey: Keys.blockKeywords) ?? []
+        let storedVisualStyleVersion = defaults.value(forKey: Keys.visualStyleVersion) ?? 0
         let requiresVisualMigration = storedVisualStyleVersion < 5
         if requiresVisualMigration {
             config.fontScale = 0.9
@@ -269,7 +272,7 @@ final class AppSettings {
         self.danmakuConfig = config
 
         if let legacyGatewayToken {
-            KeychainStore.setString(legacyGatewayToken, account: KeychainAccounts.gatewayToken)
+            KeychainStore.setString(legacyGatewayToken, account: accountPrefix + KeychainAccounts.gatewayToken)
             defaults.removeObject(forKey: Keys.gatewayToken)
         }
         defaults.removeObject(forKey: Keys.legacyBuiltInDandanplayEnabled)
@@ -387,7 +390,7 @@ final class AppSettings {
     /// 从当前设备 Keychain 清除 OpenSubtitles API Key。
     func clearOpenSubtitlesConfiguration() {
         openSubtitlesAPIKey = ""
-        KeychainStore.remove(account: KeychainAccounts.openSubtitlesAPIKey)
+        KeychainStore.remove(account: accountPrefix + KeychainAccounts.openSubtitlesAPIKey)
     }
 
     /// 返回去除首尾空白的弹弹play AppID。
@@ -463,7 +466,7 @@ final class AppSettings {
         bilibiliJct = ""
         bilibiliUserID = ""
         bilibiliBuvid3 = ""
-        KeychainStore.remove(account: KeychainAccounts.bilibiliCredential)
+        KeychainStore.remove(account: accountPrefix + KeychainAccounts.bilibiliCredential)
     }
 
     /// 把弹幕配置中需要跨会话保留的项写入存储
@@ -486,7 +489,7 @@ final class AppSettings {
         defaults.set(danmakuConfig.blockRules.blockColorful, forKey: Keys.blockColorful)
         defaults.set(danmakuConfig.blockRules.blockRepeated, forKey: Keys.blockRepeated)
         defaults.set(danmakuConfig.blockRules.keywords, forKey: Keys.blockKeywords)
-        if !suppressesCloudPush {
+        if !suppressesCloudPush && !defaults.isPrivate {
             Task { @MainActor in CloudSyncStore.shared.noteLocalChange() }
         }
     }
@@ -494,7 +497,7 @@ final class AppSettings {
     /// 把 B 站会话字段编码后写入 Keychain；SESSDATA 为空时删除记录。
     private func persistBilibiliCredential() {
         guard !bilibiliSESSDATA.isEmpty else {
-            KeychainStore.remove(account: KeychainAccounts.bilibiliCredential)
+            KeychainStore.remove(account: accountPrefix + KeychainAccounts.bilibiliCredential)
             return
         }
         let credential = StoredBilibiliCredential(
@@ -504,7 +507,7 @@ final class AppSettings {
             buvid3: bilibiliBuvid3
         )
         guard let data = try? JSONEncoder().encode(credential) else { return }
-        KeychainStore.set(data, account: KeychainAccounts.bilibiliCredential)
+        KeychainStore.set(data, account: accountPrefix + KeychainAccounts.bilibiliCredential)
     }
 }
 
@@ -514,6 +517,11 @@ enum KeychainStore {
 
     /// 读取指定账号的原始凭证数据。
     static func data(account: String) -> Data? {
+        try? readData(account: account)
+    }
+
+    /// 仅当账号不存在时返回空值，供需要区分设备锁定和首次创建的调用方使用。
+    static func readData(account: String) throws -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -522,8 +530,12 @@ enum KeychainStore {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
-        return result as? Data
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+        return data
     }
 
     /// 读取指定账号的 UTF-8 字符串。
@@ -542,20 +554,21 @@ enum KeychainStore {
 
     /// 更新或新增指定账号的凭证数据，并报告 Keychain 是否接受写入。
     @discardableResult
-    static func set(_ data: Data, account: String) -> Bool {
+    static func set(_ data: Data, account: String, createOnly: Bool = false) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
         let attributes: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        let status = createOnly ? errSecItemNotFound : SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
             var item = query
             item[kSecValueData as String] = data
-            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            item[kSecAttrAccessible as String] = account.hasPrefix("private.")
+                ? kSecAttrAccessibleWhenUnlockedThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock
             let added = SecItemAdd(item as CFDictionary, nil)
-            if added == errSecDuplicateItem {
+            if added == errSecDuplicateItem && !createOnly {
                 return SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess
                     && Self.data(account: account) == data
             }
@@ -577,35 +590,37 @@ enum KeychainStore {
 
 /// 弹幕偏移的持久化（FR-SYNC-002）。
 /// M0 支持剧集与全局两级，键由解析出的剧名与季集号构成。
-enum OffsetStore {
-    private static let key = "danmaku.offsets"
+struct OffsetStore: Sendable {
+    let storage: MediaStorage
+    private let key = "danmaku.offsets"
 
     /// 读取某个剧集的偏移，没有记录时回落到全局值
-    static func offset(seriesKey: String, seasonKey: String) -> Double {
-        let map = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+    func offset(seriesKey: String, seasonKey: String) -> Double {
+        let map = storage.value(forKey: key) as [String: Double]? ?? [:]
         return map[seasonKey] ?? map[seriesKey] ?? map["global"] ?? 0
     }
 
     /// 保存某个季的偏移，同季其他集自动继承
-    static func save(offset: Double, seasonKey: String) {
-        var map = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+    func save(offset: Double, seasonKey: String) {
+        var map = storage.value(forKey: key) as [String: Double]? ?? [:]
         map[seasonKey] = offset
-        UserDefaults.standard.set(map, forKey: key)
+        storage.set(map, forKey: key)
+        guard !storage.isPrivate else { return }
         Task { @MainActor in CloudSyncStore.shared.noteLocalChange() }
     }
 
     /// 导出所有剧集弹幕偏移。
     /// - Returns: JSON 编码失败时返回 nil。
-    static func exportData() -> Data? {
-        let map = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] ?? [:]
+    func exportData() -> Data? {
+        let map = storage.value(forKey: key) as [String: Double]? ?? [:]
         return try? JSONEncoder().encode(map)
     }
 
     /// 从 iCloud 快照替换弹幕偏移。
     /// - Parameter data: JSON 编码的偏移字典。
-    static func importData(_ data: Data?) {
+    func importData(_ data: Data?) {
         guard let data,
               let map = try? JSONDecoder().decode([String: Double].self, from: data) else { return }
-        UserDefaults.standard.set(map, forKey: key)
+        storage.set(map, forKey: key)
     }
 }

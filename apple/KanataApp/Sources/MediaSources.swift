@@ -1,5 +1,9 @@
+import KanataCore
 import Foundation
 import SwiftUI
+#if os(iOS)
+import SafariServices
+#endif
 import UIKit
 import UniformTypeIdentifiers
 
@@ -23,12 +27,13 @@ private struct MediaSourceConnectionDraft: Codable {
 }
 
 /// 只持久化服务器等非敏感字段，密码、令牌与验证码绝不写入 UserDefaults。
-private enum MediaSourceDraftStore {
+private struct MediaSourceDraftStore: Sendable {
+    let storage: MediaStorage
     /// 读取指定类型上次未完成的连接草稿。
     /// - Parameter kind: 媒体源类型。
     /// - Returns: 已保存草稿；不存在时返回空草稿。
-    static func load(for kind: MediaSourceKind) -> MediaSourceConnectionDraft {
-        guard let data = UserDefaults.standard.data(forKey: key(for: kind)),
+    func load(for kind: MediaSourceKind) -> MediaSourceConnectionDraft {
+        guard let data: Data = storage.value(forKey: key(for: kind)),
               let value = try? JSONDecoder().decode(MediaSourceConnectionDraft.self, from: data) else {
             return MediaSourceConnectionDraft()
         }
@@ -39,21 +44,21 @@ private enum MediaSourceDraftStore {
     /// - Parameters:
     ///   - draft: 当前表单内容。
     ///   - kind: 媒体源类型。
-    static func save(_ draft: MediaSourceConnectionDraft, for kind: MediaSourceKind) {
+    func save(_ draft: MediaSourceConnectionDraft, for kind: MediaSourceKind) {
         guard let data = try? JSONEncoder().encode(draft) else { return }
-        UserDefaults.standard.set(data, forKey: key(for: kind))
+        storage.set(data, forKey: key(for: kind))
     }
 
     /// 连接成功后清除该类型草稿。
     /// - Parameter kind: 媒体源类型。
-    static func clear(for kind: MediaSourceKind) {
-        UserDefaults.standard.removeObject(forKey: key(for: kind))
+    func clear(for kind: MediaSourceKind) {
+        storage.removeObject(forKey: key(for: kind))
     }
 
     /// 返回媒体源类型隔离的存储键。
     /// - Parameter kind: 媒体源类型。
     /// - Returns: UserDefaults 键。
-    private static func key(for kind: MediaSourceKind) -> String {
+    private func key(for kind: MediaSourceKind) -> String {
         "mediaSource.connectionDraft.\(kind.rawValue)"
     }
 }
@@ -67,7 +72,8 @@ struct MediaSourceSheet: View {
     let usesParentNavigation: Bool
     @Environment(AppSettings.self) private var settings
     @Environment(\.dismiss) private var dismiss
-    @State private var profiles = MediaSourceProfileStore.load()
+    let space: MediaSpace
+    @State private var profiles: [MediaSourceProfile]
     @State private var browsingProfile: MediaSourceProfile?
     @State private var editingProfile: MediaSourceProfile?
     @State private var isImportingFolder = false
@@ -84,6 +90,7 @@ struct MediaSourceSheet: View {
     ///   - initiallyBrowsingProfile: 首次进入时要打开的已有连接。
     ///   - initiallyEditingProfile: 首次进入时要修改的失效连接。
     init(
+        space: MediaSpace,
         onAdd: @escaping ([LibraryItem]) -> Void,
         onImport: @escaping ([LibraryItem]) -> Void,
         onReturnHome: @escaping () -> Void,
@@ -92,6 +99,8 @@ struct MediaSourceSheet: View {
         initiallyBrowsingProfile: MediaSourceProfile? = nil,
         initiallyEditingProfile: MediaSourceProfile? = nil
     ) {
+        self.space = space
+        _profiles = State(initialValue: space.profiles.load())
         self.onAdd = onAdd
         self.onImport = onImport
         self.onReturnHome = onReturnHome
@@ -126,7 +135,7 @@ struct MediaSourceSheet: View {
                 #if os(tvOS)
                 Section("手机辅助配置") {
                     NavigationLink {
-                        TVMediaSourcePairingView(onSaved: reloadProfiles)
+                        TVMediaSourcePairingView(space: space, onSaved: reloadProfiles)
                     } label: {
                         sourceLabel(
                             "扫码在手机上配置",
@@ -160,7 +169,7 @@ struct MediaSourceSheet: View {
                                         Label("编辑连接", systemImage: "pencil")
                                     }
                                     Button(role: .destructive) {
-                                        MediaSourceProfileStore.remove(profile)
+                                        space.profiles.remove(profile)
                                         reloadProfiles()
                                     } label: {
                                         Label("删除登录记录", systemImage: "trash")
@@ -308,7 +317,7 @@ struct MediaSourceSheet: View {
                             .contextMenu {
                                 Button("编辑连接", systemImage: "pencil") { editingProfile = profile }
                                 Button("删除登录记录", systemImage: "trash", role: .destructive) {
-                                    MediaSourceProfileStore.remove(profile)
+                                    space.profiles.remove(profile)
                                     reloadProfiles()
                                 }
                             }
@@ -318,7 +327,7 @@ struct MediaSourceSheet: View {
                 Text("添加新连接").font(.title3.bold())
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 18) {
                     NavigationLink {
-                        TVMediaSourcePairingView(onSaved: reloadProfiles)
+                        TVMediaSourcePairingView(space: space, onSaved: reloadProfiles)
                     } label: {
                         tvSourceTile("用手机配置", detail: "扫描二维码，在手机上填写连接信息", symbol: "qrcode")
                     }
@@ -389,7 +398,8 @@ struct MediaSourceSheet: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("连接你的媒体")
                     .font(.title3.weight(.bold))
-                Text("选择直链、文件目录或媒体服务器；连接信息可复用，密码和令牌只存储在钥匙串。")
+                Text(space.isPrivate ? "这里添加的媒体源仅在隐私空间显示。服务器仍可能保留访问记录。" : "添加直链、文件目录或媒体服务器。密码和令牌保存在本机钥匙串。")
+                    .lineSpacing(3)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -455,7 +465,7 @@ struct MediaSourceSheet: View {
 
     /// 重新读取媒体源历史并通知首页刷新频道。
     private func reloadProfiles() {
-        profiles = MediaSourceProfileStore.load()
+        profiles = space.profiles.load()
         onSourcesChanged()
     }
 
@@ -466,6 +476,10 @@ struct MediaSourceSheet: View {
             guard let root = try result.get().first else { return }
             let accessing = root.startAccessingSecurityScopedResource()
             defer { if accessing { root.stopAccessingSecurityScopedResource() } }
+            if space.isPrivate && space.isSharedDocument(root) {
+                importError = "Kanata 文件夹会自动加入普通媒体库，请选择其他目录。"
+                return
+            }
             let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey]
             guard let enumerator = FileManager.default.enumerator(
                 at: root,
@@ -617,6 +631,7 @@ private struct DirectMediaSourceView: View {
 
 /// 新媒体源登录界面；连接成功后直接切换到频道浏览器。
 private struct MediaSourceConnectionView: View {
+    @Environment(MediaSpace.self) private var space
     let kind: MediaSourceKind
     let existingProfile: MediaSourceProfile?
     let onSaved: (MediaSourceProfile) -> Void
@@ -733,7 +748,7 @@ private struct MediaSourceConnectionView: View {
                     Text(plexLoginMode == .account
                         ? "登录 Plex 账号后自动发现服务器、测试连接并选择最快线路。"
                         : "仅在你已经知道服务器地址和 X-Plex-Token 时使用。")
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -752,50 +767,50 @@ private struct MediaSourceConnectionView: View {
                         Text("HTTPS").tag("https")
                     }
                     .pickerStyle(.segmented)
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("域名或 IP 地址")
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                         TextField("输入服务器域名或 IP 地址", text: $serverHost)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
                     }
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("端口")
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                         TextField(defaultPort, text: $serverPort)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.numberPad)
                     }
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("基础路径（可选）")
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                         TextField(kind == .webDAV ? "例如 /dav" : "例如 /\(kind.rawValue)", text: $serverPath)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        Text("仅当服务部署在子路径下才填写，例如反向代理入口 /dav；通常留空。")
-                            .font(.caption)
+                        Text("通常留空。服务部署在子路径时填写，例如 /dav。")
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                     if kind == .webDAV {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 4) {
                             Text("媒体起始目录（可选）")
-                                .font(.caption.weight(.semibold))
+                                .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.secondary)
                             TextField("例如 /Movies", text: $rootPath)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            Text("连接后从这个目录开始浏览；/ 表示从 WebDAV 根目录开始。")
-                                .font(.caption)
+                            Text("填 / 从 WebDAV 根目录开始浏览。")
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Text("将连接到：\(serverPreview)")
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -809,7 +824,7 @@ private struct MediaSourceConnectionView: View {
                     }
                     .buttonStyle(KanataPrimaryButtonStyle())
                     Text("Kanata 会优先测试局域网直连，其次远程直连，最后才使用 Plex Relay。")
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             } else {
@@ -843,13 +858,13 @@ private struct MediaSourceConnectionView: View {
                     .disabled(serverHost.isEmpty || isLoading || (kind == .plex && !hasUsablePlexToken))
                     if serverHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text("请先填写域名或 IP 地址")
-                            .font(.caption)
+                            .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
             }
             if let errorMessage {
-                Text(errorMessage).foregroundStyle(.red).font(.caption)
+                Text(errorMessage).foregroundStyle(.red).font(.footnote)
             }
         }
         .kanataFormBackground()
@@ -857,6 +872,7 @@ private struct MediaSourceConnectionView: View {
 
     /// 校验服务器和凭证，保存历史记录并进入频道浏览器。
     private func connect() async {
+        let destination = space
         guard let serverURL = normalizedServerURL() else {
             errorMessage = "请输入有效的 HTTP 或 HTTPS 服务器地址"
             return
@@ -915,9 +931,10 @@ private struct MediaSourceConnectionView: View {
                     replacesSecret = true
                 }
             }
+            guard !destination.locked, !Task.isCancelled else { return }
             let value: MediaSourceProfile
             if let existingProfile {
-                value = try MediaSourceProfileStore.update(
+                value = try destination.profiles.update(
                     existingProfile,
                     name: resolvedName(server: serverURL),
                     serverURL: serverURL,
@@ -926,7 +943,7 @@ private struct MediaSourceConnectionView: View {
                     secret: replacesSecret ? secret : nil
                 )
             } else {
-                value = try MediaSourceProfileStore.upsert(
+                value = try destination.profiles.upsert(
                     kind: kind,
                     name: resolvedName(server: serverURL),
                     serverURL: serverURL,
@@ -936,7 +953,7 @@ private struct MediaSourceConnectionView: View {
                 )
             }
             profile = value
-            if existingProfile == nil { MediaSourceDraftStore.clear(for: kind) }
+            if existingProfile == nil { MediaSourceDraftStore(storage: space.storage).clear(for: kind) }
             onSaved(value)
         } catch {
             errorMessage = error.localizedDescription
@@ -950,7 +967,7 @@ private struct MediaSourceConnectionView: View {
               name.isEmpty,
               serverHost.isEmpty,
               username.isEmpty else { return }
-        let draft = MediaSourceDraftStore.load(for: kind)
+        let draft = MediaSourceDraftStore(storage: space.storage).load(for: kind)
         name = draft.name
         if let url = URL(string: draft.server), url.host != nil {
             applyServerURL(url)
@@ -965,7 +982,7 @@ private struct MediaSourceConnectionView: View {
     /// 持久化当前媒体源的非敏感表单字段，供误触返回后恢复。
     private func saveDraft() {
         guard profile == nil, existingProfile == nil else { return }
-        MediaSourceDraftStore.save(
+        MediaSourceDraftStore(storage: space.storage).save(
             MediaSourceConnectionDraft(
                 name: name,
                 server: serverPreview,
@@ -1101,6 +1118,10 @@ private struct MediaSourceConnectionView: View {
 
 /// Plex 官方网页登录与服务器选择界面。
 private struct PlexAuthorizationView: View {
+    @Environment(MediaSpace.self) private var space
+    #if os(iOS)
+    @State private var showsLogin = false
+    #endif
     /// Plex 官方授权页可切换的登录呈现方式。
     private enum AuthorizationMode: String, CaseIterable, Identifiable {
         case web
@@ -1391,7 +1412,11 @@ private struct PlexAuthorizationView: View {
                                 Button {
                                     didOpenBrowser = true
                                     statusText = "登录成功后请返回 Kanata"
-                                    openURL(pin.authorizationURL)
+                                    if space.isPrivate {
+                                        showsLogin = true
+                                    } else {
+                                        openURL(pin.authorizationURL)
+                                    }
                                 } label: {
                                     Label("打开 Plex 官方登录页", systemImage: "safari")
                                 }
@@ -1480,6 +1505,9 @@ private struct PlexAuthorizationView: View {
                 }
             }
             .navigationTitle("登录 Plex")
+            .sheet(isPresented: $showsLogin) {
+                if let pin { PlexLoginBrowser(url: pin.authorizationURL) }
+            }
             .kanataInlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1508,6 +1536,10 @@ private struct PlexAuthorizationView: View {
                 if let values = try await client.check(value) {
                     statusText = "登录成功，正在测试最快连接…"
                     let recommendedServers = await client.recommendedServerConnections(in: values)
+                    guard !space.locked, !Task.isCancelled else { return }
+                    #if os(iOS)
+                    showsLogin = false
+                    #endif
                     if recommendedServers.count == 1, let recommended = recommendedServers.first {
                         statusText = "已自动选择 \(recommended.serverName)"
                         onSelect(recommended)
@@ -1530,6 +1562,7 @@ private struct PlexAuthorizationView: View {
 
 /// 已保存媒体源的统一频道入口。
 struct MediaSourceChannelView: View {
+    @Environment(MediaSpace.self) private var space
     let profile: MediaSourceProfile
     let onAdd: ([LibraryItem]) -> Void
     let onReturnHome: () -> Void
@@ -1553,7 +1586,7 @@ struct MediaSourceChannelView: View {
         }
         .navigationTitle(profile.name)
         .kanataInlineNavigationTitle()
-        .task { MediaSourceProfileStore.touch(profile) }
+        .task { space.profiles.touch(profile) }
     }
 }
 
@@ -2934,6 +2967,7 @@ private final class MediaSourceArtworkCache {
 
 /// 下载带媒体服务器认证头的频道海报。
 private struct MediaServerArtworkView: View {
+    @Environment(MediaSpace.self) private var space
     let url: URL?
     let headers: [String: String]
     let fallbackSymbol: String
@@ -2961,19 +2995,34 @@ private struct MediaServerArtworkView: View {
     private func load() async {
         guard let url else { return }
         let key = url.absoluteString
-        if let cached = MediaSourceArtworkCache.shared.image(for: key) {
+        if !space.isPrivate, let cached = MediaSourceArtworkCache.shared.image(for: key) {
             image = cached
             return
         }
         var request = URLRequest(url: url)
         headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.cachePolicy = .returnCacheDataElseLoad
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await space.session.data(for: request),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let source = UIImage(data: data),
               let value = await source.byPreparingThumbnail(ofSize: CGSize(width: 216, height: 288)) else { return }
-        MediaSourceArtworkCache.shared.insert(value, for: key)
+        if !space.isPrivate { MediaSourceArtworkCache.shared.insert(value, for: key) }
         image = value
     }
 }
+
+#if os(iOS)
+/// 在应用内打开 Plex 官方授权页，避免切到外部浏览器触发空间锁定。
+private struct PlexLoginBrowser: UIViewControllerRepresentable {
+    let url: URL
+
+    /// 用系统浏览器加载本次授权链接。
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        SFSafariViewController(url: url)
+    }
+
+    /// 链接在本次授权期间固定，界面刷新时保留登录进度。
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
+#endif

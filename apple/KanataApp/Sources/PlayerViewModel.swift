@@ -63,6 +63,13 @@ enum DanmakuSeasonAlignment: Equatable {
 @MainActor
 @Observable
 final class PlayerViewModel {
+    let space: MediaSpace
+
+    /// 固定本次播放的空间，避免退出后回调把进度写入其他媒体库。
+    init(space: MediaSpace) {
+        self.space = space
+    }
+
 
     enum LoadState: Equatable {
         case idle
@@ -103,7 +110,7 @@ final class PlayerViewModel {
                 offset = clampedOffset
                 return
             }
-            if let seasonKey { OffsetStore.save(offset: offset, seasonKey: seasonKey) }
+            if let seasonKey { space.offsets.save(offset: offset, seasonKey: seasonKey) }
             onItemsChanged?(shiftedItems)
         }
     }
@@ -217,6 +224,14 @@ final class PlayerViewModel {
         matchingTask = nil
         mediaTask = nil
         saveProgressIfNeeded(force: true)
+        mediaKey = ""
+        onItemsChanged = nil
+        onTimeChanged = nil
+        onPlaybackStateChanged = nil
+        onPlaybackEnded = nil
+        onPlaybackFailed = nil
+        onPreviousTrackRequested = nil
+        onNextTrackRequested = nil
         if let timeObserver {
             player?.removeTimeObserver(timeObserver)
             self.timeObserver = nil
@@ -264,6 +279,8 @@ final class PlayerViewModel {
         danmakuMatchKey: String? = nil,
         nowPlaying: PlaybackNowPlayingMetadata? = nil
     ) async {
+        guard !space.locked, !Task.isCancelled else { return }
+        space.player = self
         configurePlaybackAudioSession()
         playbackHasFailed = false
         resetDanmakuState()
@@ -286,7 +303,13 @@ final class PlayerViewModel {
         self.danmakuMatchKey = danmakuMatchKey
         currentPlaybackURL = url
         currentDisplayName = displayName
-        nowPlayingMetadata = nowPlaying
+        nowPlayingMetadata = space.isPrivate ? nil : nowPlaying
+        if space.isPrivate {
+            // KSPlayer 会自动补全空缺的标题和作者，预先填入无关媒体的占位值。
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+                MPMediaItemPropertyTitle: "Kanata", MPMediaItemPropertyArtist: ""
+            ]
+        }
         mediaInfo.source = url.isFileURL ? "本地文件" : (url.host ?? "网络视频")
         usesUniversalPlayer = forceUniversalPlayer
             || Self.requiresUniversalPlayer(url: url, fileName: mediaFileName ?? displayName)
@@ -307,18 +330,20 @@ final class PlayerViewModel {
                 localDuration = duration.seconds.isFinite ? duration.seconds : 0
             }
 
+            guard !space.locked, !Task.isCancelled else { return }
             let item = AVPlayerItem(asset: asset)
             let player = AVPlayer(playerItem: item)
             player.automaticallyWaitsToMinimizeStalling = true
-            player.allowsExternalPlayback = true
-            player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+            player.allowsExternalPlayback = !space.isPrivate
+            player.audiovisualBackgroundPlaybackPolicy = space.isPrivate ? .pauses : .continuesIfPossible
             self.player = player
             installTimeObserver(on: player)
             installPlaybackObservers(on: player, item: item)
-            resumePosition = PlaybackProgressStore.position(for: mediaKey, duration: localDuration)
+            resumePosition = space.progress.position(for: mediaKey, duration: localDuration)
             if let resumePosition {
                 await player.seek(to: CMTime(seconds: resumePosition, preferredTimescale: 600))
             }
+            guard !space.locked, !Task.isCancelled else { return }
             mediaTask = Task { [weak self] in
                 await self?.loadMediaOptions(asset: asset, item: item)
             }
@@ -339,6 +364,7 @@ final class PlayerViewModel {
     private func openUniversalPlayer(url: URL, requestHeaders: [String: String]) {
         let options = KSOptions()
         options.registerRemoteControll = false
+        options.canStartPictureInPictureAutomaticallyFromInline = !space.isPrivate
         options.isAccurateSeek = true
         options.isSecondOpen = true
         options.autoSelectEmbedSubtitle = true
@@ -348,7 +374,7 @@ final class PlayerViewModel {
         options.hardwareDecode = false
         options.videoFilters.append("format=nv12")
         #endif
-        if let snapshot = PlaybackProgressStore.snapshot(for: mediaKey) {
+        if let snapshot = space.progress.snapshot(for: mediaKey) {
             resumePosition = snapshot.position
             localDuration = snapshot.duration
             options.startPlayTime = snapshot.position
@@ -357,7 +383,7 @@ final class PlayerViewModel {
         KSOptions.firstPlayerType = KSMEPlayer.self
         let layer = KSPlayerLayer(url: url, isAutoPlay: false, options: options, delegate: self)
         KSOptions.firstPlayerType = previousPlayerType
-        layer.player.allowsExternalPlayback = true
+        layer.player.allowsExternalPlayback = !space.isPrivate
         universalPlayerLayer = layer
         loadUniversalMediaOptions(from: layer)
     }
@@ -395,7 +421,7 @@ final class PlayerViewModel {
         let parsedTitle = TitleParser.parse(keywordSource)
         parsed = parsedTitle
         seasonKey = "\(parsedTitle.title)|S\(parsedTitle.season ?? 1)"
-        offset = OffsetStore.offset(
+        offset = space.offsets.offset(
             seriesKey: parsedTitle.title,
             seasonKey: seasonKey ?? parsedTitle.title
         )
@@ -408,7 +434,7 @@ final class PlayerViewModel {
             duration: localDuration
         ))
         currentFingerprint = bindingFingerprint
-        let confirmedMatch = danmakuMatchKey.flatMap { DanmakuBindingStore.confirmedMatch(for: $0) }
+        let confirmedMatch = danmakuMatchKey.flatMap { space.bindings.confirmedMatch(for: $0) }
         candidateSearchTitle = confirmedMatch?.searchTitle
 
         if let bindingFingerprint {
@@ -416,7 +442,26 @@ final class PlayerViewModel {
         }
         guard canContinueDanmakuWork else { return }
 
-        let savedCandidate = bindingFingerprint.flatMap { DanmakuBindingStore.candidate(for: $0) }
+        if DemoMediaStore.contains(videoURL: url) {
+            do {
+                if localItems.isEmpty {
+                    guard let resource = Bundle.main.url(forResource: "kanata-demo", withExtension: "xml") else {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
+                    try await importLocalDanmaku(data: Data(contentsOf: resource), fileName: "kanata-demo.xml")
+                }
+                danmakuStats = "原创演示 · \(localItems.count) 条本地弹幕 · 无需账号或网络"
+            } catch {
+                danmakuStats = "演示弹幕加载失败：\(error.localizedDescription)"
+            }
+            return
+        }
+
+        guard space.autoMatch else {
+            danmakuStats = localItems.isEmpty ? "自动搜索已关闭，可手动匹配弹幕" : "已加载本地弹幕"
+            return
+        }
+        let savedCandidate = bindingFingerprint.flatMap { space.bindings.candidate(for: $0) }
             .flatMap { candidate -> ProviderCandidate? in
                 if let confirmedMatch {
                     guard confirmedMatch.matches(candidate) else { return nil }
@@ -530,7 +575,7 @@ final class PlayerViewModel {
         guard await loadDanmaku(for: candidate), mediaKey == playbackKey,
               danmakuMatchKey == preferenceKey else { return false }
         if let preferenceKey, !searchTitle.isEmpty {
-            DanmakuBindingStore.saveConfirmedMatch(
+            space.bindings.saveConfirmedMatch(
                 ConfirmedDanmakuMatch(searchTitle: searchTitle, candidate: candidate),
                 for: preferenceKey
             )
@@ -815,11 +860,11 @@ final class PlayerViewModel {
         onlineItems = items
         rebuildRawItems()
         if persistBinding, let currentFingerprint {
-            DanmakuBindingStore.save(candidate, for: currentFingerprint)
-            CloudSyncStore.shared.noteLocalChange()
+            space.bindings.save(candidate, for: currentFingerprint)
+            if !space.isPrivate { CloudSyncStore.shared.noteLocalChange() }
         }
         if let currentFingerprint {
-            try? await DanmakuCacheStore.shared.save(
+            try? await space.cache.save(
                 items: items,
                 candidate: candidate,
                 for: currentFingerprint,
@@ -845,7 +890,7 @@ final class PlayerViewModel {
         let items = try await Task.detached(priority: .userInitiated) {
             try LocalDanmakuParser.parse(data: data, fileName: fileName)
         }.value
-        try await LocalDanmakuStore.shared.save(
+        try await space.localDanmaku.save(
             items: items,
             fileName: fileName,
             for: currentFingerprint
@@ -862,7 +907,7 @@ final class PlayerViewModel {
     /// 移除当前视频关联的本地弹幕文件与已加载数据。
     func removeLocalDanmaku() async throws {
         guard let currentFingerprint else { return }
-        try await LocalDanmakuStore.shared.remove(for: currentFingerprint)
+        try await space.localDanmaku.remove(for: currentFingerprint)
         localItems = []
         localDanmakuFileName = nil
         localDanmakuCount = 0
@@ -875,9 +920,9 @@ final class PlayerViewModel {
     /// 删除当前视频保存的在线来源绑定，下次播放将重新自动匹配。
     func removeCurrentBinding() {
         guard let currentFingerprint else { return }
-        DanmakuBindingStore.remove(for: currentFingerprint)
-        if let danmakuMatchKey { DanmakuBindingStore.removeConfirmedMatch(for: danmakuMatchKey) }
-        CloudSyncStore.shared.noteLocalChange()
+        space.bindings.remove(for: currentFingerprint)
+        if let danmakuMatchKey { space.bindings.removeConfirmedMatch(for: danmakuMatchKey) }
+        if !space.isPrivate { CloudSyncStore.shared.noteLocalChange() }
         currentBinding = nil
         danmakuStats = "已解除绑定，当前弹幕继续播放"
     }
@@ -929,7 +974,7 @@ final class PlayerViewModel {
     /// 读取当前视频此前导入的本地弹幕归档。
     private func loadPersistedLocalDanmaku(for fingerprint: MediaFingerprint) async {
         do {
-            guard let archive = try await LocalDanmakuStore.shared.load(for: fingerprint) else { return }
+            guard let archive = try await space.localDanmaku.load(for: fingerprint) else { return }
             localItems = archive.items
             localDanmakuFileName = archive.fileName
             localDanmakuCount = archive.items.count
@@ -944,7 +989,7 @@ final class PlayerViewModel {
         for candidate: ProviderCandidate,
         fingerprint: MediaFingerprint
     ) async -> Bool {
-        guard let archive = try? await DanmakuCacheStore.shared.load(
+        guard let archive = try? await space.cache.load(
             for: fingerprint,
             candidate: candidate
         ), !archive.items.isEmpty else {
@@ -1029,6 +1074,7 @@ final class PlayerViewModel {
 
     /// 按当前倍速继续播放。
     func play() {
+        guard !space.locked else { return }
         if let universalPlayerLayer {
             universalPlayerLayer.player.playbackRate = Float(playbackRate)
             universalPlayerLayer.play()
@@ -1123,7 +1169,7 @@ final class PlayerViewModel {
             )
         }
         lastProgressSaveTime = target
-        PlaybackProgressStore.save(position: target, duration: localDuration, for: mediaKey)
+        if space.saveHistory && !mediaKey.isEmpty { space.progress.save(position: target, duration: localDuration, for: mediaKey) }
         updateNowPlayingInfo(
             elapsedTime: target,
             playbackRate: isPlaybackActive ? playbackRate : 0
@@ -1337,7 +1383,7 @@ final class PlayerViewModel {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                PlaybackProgressStore.remove(for: self.mediaKey)
+                if self.space.saveHistory { self.space.progress.remove(for: self.mediaKey) }
                 self.onPlaybackStateChanged?(false)
                 self.onPlaybackEnded?()
             }
@@ -1355,7 +1401,7 @@ final class PlayerViewModel {
 
     /// 返回当前弹幕异步任务是否仍属于可播放媒体。
     private var canContinueDanmakuWork: Bool {
-        !playbackHasFailed && !Task.isCancelled
+        !space.locked && !playbackHasFailed && !Task.isCancelled
     }
 
     /// 把底层 AVPlayer 错误转换为用户可执行的播放建议，避免只显示 Cannot Open。
@@ -1430,11 +1476,11 @@ final class PlayerViewModel {
     ///   - currentTime: 可选的当前秒数，缺省时读取播放器。
     ///   - force: 是否忽略五秒节流。
     private func saveProgressIfNeeded(currentTime: Double? = nil, force: Bool = false) {
-        guard !mediaKey.isEmpty else { return }
+        guard space.saveHistory, !mediaKey.isEmpty else { return }
         let value = currentTime ?? currentPlaybackTime
         guard force || abs(value - lastProgressSaveTime) >= 5 else { return }
         lastProgressSaveTime = value
-        PlaybackProgressStore.save(position: value, duration: localDuration, for: mediaKey)
+        space.progress.save(position: value, duration: localDuration, for: mediaKey)
     }
 
     /// 把秒数转换为播放信息面板使用的时间文本。
@@ -1481,7 +1527,7 @@ extension PlayerViewModel: KSPlayerLayerDelegate {
             onPlaybackStateChanged?(false)
         case .playedToTheEnd:
             isBuffering = false
-            PlaybackProgressStore.remove(for: mediaKey)
+            if space.saveHistory { space.progress.remove(for: mediaKey) }
             onPlaybackStateChanged?(false)
             onPlaybackEnded?()
         case .error, .initialized:

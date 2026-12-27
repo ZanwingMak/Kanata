@@ -62,18 +62,30 @@ private enum RecentLibraryEntry: Identifiable {
 
 /// 媒体库首页，统一管理本地文件、网络直链、WebDAV 与媒体服务器条目。
 struct LibraryView: View {
+    let space: MediaSpace
+    @Environment(PrivacyController.self) private var privacy
+
+    /// 从指定空间创建首页，切换时丢弃旧的搜索、弹窗与播放队列。
+    init(space: MediaSpace) {
+        self.space = space
+        _items = State(initialValue: space.library.load())
+        _progressSnapshots = State(initialValue: space.progress.snapshots())
+        _mediaSources = State(initialValue: space.profiles.load())
+        _favoriteIDs = State(initialValue: space.favorites.load())
+    }
+
     @Environment(AppSettings.self) private var settings
     @State private var isImporting = false
     @State private var isShowingSettings = false
-    @State private var items: [LibraryItem] = LibraryStore.load()
-    @State private var progressSnapshots = PlaybackProgressStore.snapshots()
+    @State private var items: [LibraryItem]
+    @State private var progressSnapshots: [String: PlaybackProgressStore.Snapshot]
     @State private var playing: PlaybackQueue?
     @State private var importError: String?
     @State private var isProcessingImport = false
     @State private var isAddingMediaSource = false
     @State private var searchText = ""
     @State private var isSearching = false
-    @State private var mediaSources = MediaSourceProfileStore.load()
+    @State private var mediaSources: [MediaSourceProfile]
     @State private var browsingSource: MediaSourceProfile?
     #if os(tvOS)
     @State private var sourceToOpenFromHome: MediaSourceProfile?
@@ -85,7 +97,7 @@ struct LibraryView: View {
     @State private var sourceToEditFromHome: MediaSourceProfile?
     @State private var filterMode = LibraryFilterMode.all
     @State private var sortMode = LibrarySortMode.added
-    @State private var favoriteIDs = LibraryFavoriteStore.load()
+    @State private var favoriteIDs: Set<String>
     @State private var selectedCollectionID: String?
     @State private var libraryNotice: String?
     @State private var mediaSourceNotice: String?
@@ -123,7 +135,7 @@ struct LibraryView: View {
         #if os(tvOS)
         48
         #else
-        18
+        28
         #endif
     }
 
@@ -263,12 +275,12 @@ struct LibraryView: View {
         }, by: { $0.collectionID ?? "" })
         return grouped.compactMap { id, values in
             guard !id.isEmpty else { return nil }
-            let allSorted = CollectionLayoutStore.ordered(
+            let allSorted = space.layouts.ordered(
                 values,
                 collectionID: id,
                 includesIgnored: true
             )
-            let active = CollectionLayoutStore.ordered(values, collectionID: id)
+            let active = space.layouts.ordered(values, collectionID: id)
             guard let first = allSorted.first else { return nil }
             let resumable = active.compactMap { item -> (LibraryItem, Date)? in
                 guard let key = item.mediaKey,
@@ -293,13 +305,18 @@ struct LibraryView: View {
                 KanataAmbientBackground()
                 if items.isEmpty && mediaSources.isEmpty {
                     ContentUnavailableView {
-                        Label("开始建立你的媒体库", systemImage: "play.rectangle.on.rectangle")
+                        Label(space.isPrivate ? "隐私空间已解锁" : "开始建立你的媒体库", systemImage: space.isPrivate ? "lock.open" : "play.rectangle.on.rectangle")
                     } description: {
+                        if space.isPrivate {
+                            Text("在这里添加的媒体源和播放记录只在本机解锁后显示。进入后台会自动锁定。")
+                                .lineSpacing(4)
+                        } else {
                         #if os(tvOS)
                         Text("添加 NAS、HLS 或其他可访问的网络视频地址")
                         #else
-                        Text("导入本地视频或添加网络地址，Kanata 会边播放边自动匹配弹幕")
+                        Text("导入本地视频，或连接 NAS 和媒体服务器。")
                         #endif
+                        }
                     } actions: {
                         #if !os(tvOS)
                         Button("导入本地视频") { isImporting = true }
@@ -350,7 +367,7 @@ struct LibraryView: View {
                                 if !filteredItems.isEmpty && showsSeparateVideoGrid {
                                     HStack(alignment: .firstTextBaseline) {
                                         Text(searchText.isEmpty && filterMode != .collection ? "单个视频" : "视频项目")
-                                            .font(.title2.bold())
+                                            .font(.title2.weight(.semibold))
                                         Spacer()
                                         Text("\(filteredItems.count) 个项目")
                                             .font(.caption)
@@ -396,7 +413,7 @@ struct LibraryView: View {
             }
             .navigationTitle("")
             #else
-            .navigationTitle("媒体库")
+            .navigationTitle(space.isPrivate ? "隐私空间" : "媒体库")
             #endif
             .kanataLibrarySearch(text: $searchText, isPresented: $isSearching)
             .toolbar {
@@ -404,6 +421,12 @@ struct LibraryView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { isShowingSettings = true } label: {
                         Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
+                }
+                if space.isPrivate {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("锁定并退出", systemImage: "lock.fill") { privacy.lock() }
                     }
                 }
                 if !items.isEmpty || !mediaSources.isEmpty {
@@ -520,8 +543,8 @@ struct LibraryView: View {
             .fullScreenCover(item: $playing, onDismiss: {
                 progressRevision += 1
             }) { queue in
-                if queue.items.contains(where: { $0.resolveURL() != nil }) {
-                    PlayerScreen(items: queue.items, initialItemID: queue.initialItemID)
+                if queue.items.contains(where: { $0.resolveURL(in: space) != nil }) {
+                    PlayerScreen(space: space, items: queue.items, initialItemID: queue.initialItemID)
                 } else {
                     ContentUnavailableView(
                         "无法访问该文件",
@@ -543,10 +566,11 @@ struct LibraryView: View {
                 )
             }
             .navigationDestination(isPresented: $isShowingSettings) {
-                SettingsView(usesParentNavigation: true)
+                SettingsView(space: space, usesParentNavigation: true, onRestoreDemo: restoreDemoMedia)
             }
             .navigationDestination(isPresented: $isAddingMediaSource) {
                 MediaSourceSheet(
+                    space: space,
                     onAdd: addMediaSourceItems,
                     onImport: addImportedMediaSourceItems,
                     onReturnHome: returnToLibraryAfterAddingSource,
@@ -564,10 +588,11 @@ struct LibraryView: View {
             }
             #else
             .sheet(isPresented: $isShowingSettings) {
-                SettingsView()
+                SettingsView(space: space, onRestoreDemo: restoreDemoMedia)
             }
             .sheet(isPresented: $isAddingMediaSource) {
                 MediaSourceSheet(
+                    space: space,
                     onAdd: addMediaSourceItems,
                     onImport: addImportedMediaSourceItems,
                     onReturnHome: returnToLibraryAfterAddingSource,
@@ -603,6 +628,7 @@ struct LibraryView: View {
                 if let collectionID = selectedCollectionID,
                    let collection = mediaCollections.first(where: { $0.id == collectionID }) {
                     CollectionDetailView(
+                        space: space,
                         collection: collection,
                         onPlay: { queueItems, item in
                             playing = PlaybackQueue(items: queueItems, initialItemID: item.id)
@@ -614,17 +640,25 @@ struct LibraryView: View {
                 }
             }
             .task {
-                progressSnapshots = PlaybackProgressStore.snapshots()
+                progressSnapshots = space.progress.snapshots()
                 reloadMediaSources()
+                guard !space.isPrivate else { return }
+                do {
+                    items = try DemoMediaStore.install(into: items)
+                } catch {
+                    libraryNotice = "演示视频添加失败，可在设置中重试：\(error.localizedDescription)"
+                }
                 await scanDocuments()
             }
+            .onChange(of: space.historyRevision) { _, _ in progressRevision += 1 }
             .onChange(of: progressRevision) { _, _ in
-                progressSnapshots = PlaybackProgressStore.snapshots()
+                progressSnapshots = space.progress.snapshots()
             }
             .onReceive(NotificationCenter.default.publisher(for: .kanataCloudDataDidChange)) { _ in
-                items = LibraryStore.load()
+                guard !space.isPrivate else { return }
+                items = space.library.load()
                 reloadMediaSources()
-                favoriteIDs = LibraryFavoriteStore.load()
+                favoriteIDs = space.favorites.load()
                 progressRevision += 1
             }
         }
@@ -642,8 +676,9 @@ struct LibraryView: View {
     @ViewBuilder
     private var tvPlayerOverlay: some View {
         if let queue = playing {
-            if queue.items.contains(where: { $0.resolveURL() != nil }) {
+            if queue.items.contains(where: { $0.resolveURL(in: space) != nil }) {
                 PlayerScreen(
+                    space: space,
                     items: queue.items,
                     initialItemID: queue.initialItemID,
                     onDismissPlayer: closeTVPlayer
@@ -678,12 +713,16 @@ struct LibraryView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Kanata")
                         .font(.system(size: 33, weight: .bold, design: .rounded))
-                    Text("你的私人影院")
+                    Text(space.isPrivate ? "隐私空间" : "你的私人影院")
                         .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 24)
+            if space.isPrivate {
+                Button("锁定退出", systemImage: "lock.fill") { privacy.lock() }
+                    .buttonStyle(TVLibraryHeaderButtonStyle())
+            }
             Button { isShowingSettings = true } label: {
                 Label("设置", systemImage: "gearshape")
             }
@@ -866,9 +905,9 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("继续观看")
-                    .font(.title2.bold())
+                    .font(.title2.weight(.semibold))
                 Spacer()
-                Text("自动保存播放位置")
+                Text(space.saveHistory ? "自动保存播放位置" : "已暂停记录播放位置")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -892,7 +931,7 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("最近添加")
-                    .font(.title2.bold())
+                    .font(.title2.weight(.semibold))
                 Spacer()
                 Text("最新 \(recentlyAddedEntries.count) 项")
                     .font(.caption)
@@ -922,7 +961,7 @@ struct LibraryView: View {
     private var favoritesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("我的收藏")
-                .font(.title2.bold())
+                .font(.title2.weight(.semibold))
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(favoriteItems) { item in
@@ -943,7 +982,7 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("剧集与合集")
-                    .font(.title2.bold())
+                    .font(.title2.weight(.semibold))
                 Spacer()
                 Text("\(mediaCollections.count) 个合集")
                     .font(.caption)
@@ -987,14 +1026,17 @@ struct LibraryView: View {
                         .background(.black.opacity(0.62), in: Capsule())
                         .padding(10)
                 }
-                Text(collection.title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(detail ?? collectionPlaybackDetail(collection))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(collection.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(detail ?? collectionPlaybackDetail(collection))
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             .frame(width: collectionCardWidth, alignment: .leading)
         }
@@ -1022,7 +1064,7 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("媒体源")
-                    .font(.title2.bold())
+                    .font(.title2.weight(.semibold))
                 Spacer()
                 #if !os(tvOS)
                 Button { isAddingMediaSource = true } label: {
@@ -1091,7 +1133,7 @@ struct LibraryView: View {
                         #endif
                         .contextMenu {
                             Button("删除登录记录", systemImage: "trash", role: .destructive) {
-                                MediaSourceProfileStore.remove(profile)
+                                space.profiles.remove(profile)
                                 reloadMediaSources()
                             }
                         }
@@ -1245,14 +1287,17 @@ struct LibraryView: View {
                                 .padding(.bottom, 4)
                         }
                     }
-                Text(showsHistoryContext ? item.libraryTitle : (item.collectionID == nil ? item.displayName : item.libraryTitle))
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                Text(showsHistoryContext ? item.historySubtitle : item.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(showsHistoryContext ? item.libraryTitle : (item.collectionID == nil ? item.displayName : item.libraryTitle))
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(showsHistoryContext ? item.historySubtitle : item.subtitle)
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             }
             .contentShape(Rectangle())
         }
@@ -1267,7 +1312,7 @@ struct LibraryView: View {
             ) {
                 toggleFavorite(item)
             }
-            Button("从媒体库移除", systemImage: "trash", role: .destructive) {
+            Button(DemoMediaStore.contains(item) ? "删除演示视频" : "从媒体库移除", systemImage: "trash", role: .destructive) {
                 removeItem(item)
             }
             if let collectionID = item.collectionID {
@@ -1320,7 +1365,7 @@ struct LibraryView: View {
     private func play(_ item: LibraryItem) {
         let queueItems: [LibraryItem]
         if let collectionID = item.collectionID {
-            queueItems = CollectionLayoutStore.ordered(
+            queueItems = space.layouts.ordered(
                 items.filter { $0.collectionID == collectionID },
                 collectionID: collectionID
             )
@@ -1338,7 +1383,7 @@ struct LibraryView: View {
         } else {
             favoriteIDs.insert(item.id)
         }
-        LibraryFavoriteStore.save(favoriteIDs)
+        space.favorites.save(favoriteIDs)
     }
 
     /// 合并新选择的单文件或合集并返回媒体库，不自动开始播放。
@@ -1356,10 +1401,10 @@ struct LibraryView: View {
                 items.append(item)
             }
         }
-        LibraryStore.save(items)
+        space.library.save(items)
         for collectionID in Set(newItems.compactMap(\.collectionID)) {
             let collectionItems = items.filter { $0.collectionID == collectionID }
-            CollectionLayoutStore.saveOrder(
+            space.layouts.saveOrder(
                 collectionItems.sorted(by: LibraryItem.collectionOrder),
                 collectionID: collectionID
             )
@@ -1406,17 +1451,33 @@ struct LibraryView: View {
 
     /// 从历史存储刷新首页媒体源频道。
     private func reloadMediaSources() {
-        mediaSources = MediaSourceProfileStore.load()
+        mediaSources = space.profiles.load()
     }
 
-    /// 从媒体库索引移除条目，不删除原始视频文件。
+    /// 移除媒体索引；演示视频同时删除本机副本，普通媒体保留原始文件。
     /// - Parameter item: 待移除的条目。
     private func removeItem(_ item: LibraryItem) {
+        do {
+            try DemoMediaStore.remove(item)
+        } catch {
+            libraryNotice = "演示视频删除失败：\(error.localizedDescription)"
+            return
+        }
         if let account = item.credentialAccount {
             KeychainStore.remove(account: account)
         }
         items.removeAll { $0.id == item.id }
-        LibraryStore.save(items)
+        space.library.save(items)
+    }
+
+    /// 响应用户明确的恢复请求并立即刷新媒体库，重复操作不会添加重复条目。
+    private func restoreDemoMedia() -> String {
+        do {
+            items = try DemoMediaStore.install(into: items, restoring: true)
+            return "演示视频已添加到媒体库，可直接离线播放。"
+        } catch {
+            return "恢复失败：\(error.localizedDescription)"
+        }
     }
 
     /// 从媒体库移除同一合集的全部索引项，不删除服务器上的文件。
@@ -1427,8 +1488,8 @@ struct LibraryView: View {
             .compactMap(\.credentialAccount)
         accounts.forEach { KeychainStore.remove(account: $0) }
         items.removeAll { $0.collectionID == collectionID }
-        LibraryStore.save(items)
-        CollectionLayoutStore.remove(collectionID: collectionID)
+        space.library.save(items)
+        space.layouts.remove(collectionID: collectionID)
     }
 
     /// 重命名合集内全部条目并立即刷新首页和详情页。
@@ -1441,7 +1502,7 @@ struct LibraryView: View {
         for index in items.indices where items[index].collectionID == collectionID {
             items[index].collectionTitle = value
         }
-        LibraryStore.save(items)
+        space.library.save(items)
         progressRevision += 1
     }
 
@@ -1471,7 +1532,7 @@ struct LibraryView: View {
                 _ = try? await associateDanmaku(matches, with: file, replaceExisting: false)
             }
         }
-        if changed { LibraryStore.save(items) }
+        if changed { space.library.save(items) }
     }
 
     /// 处理文件选择结果，用安全作用域书签持久化访问权（FR-IMP-001）
@@ -1482,6 +1543,10 @@ struct LibraryView: View {
             let urls = try result.get()
             let videoURLs = urls.filter(isVideoFile)
             let selectedDanmakuURLs = urls.filter(isDanmakuFile)
+            if space.isPrivate && urls.contains(where: space.isSharedDocument) {
+                importError = "Kanata 文件夹会自动加入普通媒体库。请将原文件移到其他目录再导入。"
+                return
+            }
             guard !videoURLs.isEmpty else {
                 importError = "请选择至少一个视频；单独的弹幕文件可在播放页导入"
                 return
@@ -1516,7 +1581,7 @@ struct LibraryView: View {
             for item in importedItems {
                 if !items.contains(where: { $0.id == item.id }) { items.append(item) }
             }
-            LibraryStore.save(items)
+            space.library.save(items)
 
             var associatedCount = 0
             for videoURL in videoURLs {
@@ -1598,7 +1663,7 @@ struct LibraryView: View {
             try FingerprintCalculator.compute(fileURL: videoURL, duration: 0)
         }.value
         if !replaceExisting,
-           try await LocalDanmakuStore.shared.load(for: fingerprint) != nil {
+           try await space.localDanmaku.load(for: fingerprint) != nil {
             return false
         }
 
@@ -1636,7 +1701,7 @@ struct LibraryView: View {
         }
         guard !combinedItems.isEmpty else { throw LocalDanmakuError.noDanmaku }
         let displayName = fileNames.count == 1 ? fileNames[0] : "\(fileNames.count) 个本地弹幕文件"
-        try await LocalDanmakuStore.shared.save(
+        try await space.localDanmaku.save(
             items: combinedItems.sorted { $0.time < $1.time },
             fileName: displayName,
             for: fingerprint
@@ -1886,6 +1951,7 @@ private final class MediaArtworkCache {
 
 /// 媒体卡片的异步视频缩略图；优先使用服务器海报，本地视频截取第一秒。
 private struct MediaArtworkView: View {
+    @Environment(MediaSpace.self) private var space
     let item: LibraryItem
     @State private var thumbnail: UIImage?
 
@@ -1931,20 +1997,20 @@ private struct MediaArtworkView: View {
     /// 下载带认证头的服务器海报，或从本地视频第一秒生成缩略图。
     private func loadThumbnail() async {
         let cacheKey = "\(item.id)|\(item.artworkURLString ?? "local")"
-        if let cached = MediaArtworkCache.shared.image(for: cacheKey) {
+        if !space.isPrivate, let cached = MediaArtworkCache.shared.image(for: cacheKey) {
             thumbnail = cached
             return
         }
         if let rawURL = item.artworkURLString, let url = URL(string: rawURL) {
             var request = URLRequest(url: url)
-            item.requestHeaders().forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+            item.requestHeaders(in: space).forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
             request.cachePolicy = .returnCacheDataElseLoad
-            if let (data, response) = try? await URLSession.shared.data(for: request),
+            if let (data, response) = try? await space.session.data(for: request),
                let http = response as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                let source = UIImage(data: data),
                let image = await source.byPreparingThumbnail(ofSize: CGSize(width: 640, height: 360)) {
-                MediaArtworkCache.shared.insert(image, for: cacheKey)
+                if !space.isPrivate { MediaArtworkCache.shared.insert(image, for: cacheKey) }
                 thumbnail = image
             }
             return
@@ -1958,7 +2024,7 @@ private struct MediaArtworkView: View {
         generator.maximumSize = CGSize(width: 640, height: 360)
         if let (image, _) = try? await generator.image(at: CMTime(seconds: 1, preferredTimescale: 600)) {
             let prepared = UIImage(cgImage: image)
-            MediaArtworkCache.shared.insert(prepared, for: cacheKey)
+            if !space.isPrivate { MediaArtworkCache.shared.insert(prepared, for: cacheKey) }
             thumbnail = prepared
         }
     }
@@ -2188,11 +2254,11 @@ struct LibraryItem: Identifiable, Codable, Hashable {
     }
 
     /// 解析书签取回文件地址，文件已失效时返回 nil
-    func resolveURL() -> URL? {
+    func resolveURL(in space: MediaSpace? = nil) -> URL? {
         if let remoteURLString {
             guard var components = URLComponents(string: remoteURLString) else { return nil }
-            if let sourceProfileID,
-               let profile = MediaSourceProfileStore.profile(id: sourceProfileID),
+            if let sourceProfileID, let space,
+               let profile = space.profiles.profile(id: sourceProfileID),
                profile.kind == .synology,
                let sid = MediaSourceProfileStore.secret(for: profile)?.token,
                !sid.isEmpty {
@@ -2215,9 +2281,9 @@ struct LibraryItem: Identifiable, Codable, Hashable {
 
     /// 返回媒体服务器的兼容 HLS 地址，用于原始文件播放失败后的自动重试。
     /// - Returns: 不支持服务端转码或缺少凭证时返回 nil。
-    func compatibilityPlaybackURL() -> URL? {
+    func compatibilityPlaybackURL(in space: MediaSpace) -> URL? {
         guard let sourceProfileID,
-              let profile = MediaSourceProfileStore.profile(id: sourceProfileID),
+              let profile = space.profiles.profile(id: sourceProfileID),
               let server = profile.serverURL else {
             return nil
         }
@@ -2326,9 +2392,9 @@ struct LibraryItem: Identifiable, Codable, Hashable {
 
     /// 从 Keychain 读取网络媒体播放所需的请求头。
     /// - Returns: 没有凭证或凭证失效时返回空字典。
-    func requestHeaders() -> [String: String] {
+    func requestHeaders(in space: MediaSpace) -> [String: String] {
         if let sourceProfileID,
-           let profile = MediaSourceProfileStore.profile(id: sourceProfileID) {
+           let profile = space.profiles.profile(id: sourceProfileID) {
             return MediaSourceProfileStore.playbackHeaders(for: profile)
         }
         guard let credentialAccount,
@@ -2406,6 +2472,7 @@ private struct MediaCollection: Identifiable {
 
 /// 合集详情与剧集编排页面，播放前让用户确认顺序和忽略项。
 private struct CollectionDetailView: View {
+    let space: MediaSpace
     let collection: MediaCollection
     let onPlay: ([LibraryItem], LibraryItem) -> Void
     let onRemove: (LibraryItem) -> Void
@@ -2425,24 +2492,26 @@ private struct CollectionDetailView: View {
     ///   - onRename: 合集重命名回调。
     ///   - onChanged: 编排变化通知。
     init(
+        space: MediaSpace,
         collection: MediaCollection,
         onPlay: @escaping ([LibraryItem], LibraryItem) -> Void,
         onRemove: @escaping (LibraryItem) -> Void,
         onRename: @escaping (String, String) -> Void,
         onChanged: @escaping () -> Void
     ) {
+        self.space = space
         self.collection = collection
         self.onPlay = onPlay
         self.onRemove = onRemove
         self.onRename = onRename
         self.onChanged = onChanged
-        let values = CollectionLayoutStore.ordered(
+        let values = space.layouts.ordered(
             collection.items,
             collectionID: collection.id,
             includesIgnored: true
         )
         _orderedItems = State(initialValue: values)
-        _ignoredIDs = State(initialValue: CollectionLayoutStore.layout(for: collection.id).ignoredItemIDs)
+        _ignoredIDs = State(initialValue: space.layouts.layout(for: collection.id).ignoredItemIDs)
         _collectionTitle = State(initialValue: collection.title)
         _pendingTitle = State(initialValue: collection.title)
     }
@@ -2456,7 +2525,7 @@ private struct CollectionDetailView: View {
     private var primaryPlaybackItem: LibraryItem? {
         let resumable = activeItems.compactMap { item -> (LibraryItem, Date)? in
             guard let key = item.mediaKey,
-                  let snapshot = PlaybackProgressStore.snapshot(for: key) else { return nil }
+                  let snapshot = space.progress.snapshot(for: key) else { return nil }
             return (item, snapshot.updatedAt)
         }
         .max { $0.1 < $1.1 }?.0
@@ -2467,7 +2536,7 @@ private struct CollectionDetailView: View {
     private var primaryPlaybackTitle: String {
         guard let item = primaryPlaybackItem,
               let key = item.mediaKey,
-              PlaybackProgressStore.snapshot(for: key) != nil else {
+              space.progress.snapshot(for: key) != nil else {
             return "播放"
         }
         guard activeItems.count > 1 else { return "继续播放" }
@@ -2634,7 +2703,7 @@ private struct CollectionDetailView: View {
             .frame(width: 420)
             .focusSection()
             VStack(alignment: .leading, spacing: 24) {
-                Text("剧集").font(.title2.bold())
+                Text("剧集").font(.title2.weight(.semibold))
                 ScrollView {
                     LazyVStack(spacing: 18) {
                         ForEach(Array(orderedItems.enumerated()), id: \.element.id) { index, item in
@@ -2736,8 +2805,8 @@ private struct CollectionDetailView: View {
     /// 切换一集是否参与自动连播。
     /// - Parameter item: 用户操作的剧集。
     private func toggleIgnored(_ item: LibraryItem) {
-        CollectionLayoutStore.toggleIgnored(itemID: item.id, collectionID: collection.id)
-        ignoredIDs = CollectionLayoutStore.layout(for: collection.id).ignoredItemIDs
+        space.layouts.toggleIgnored(itemID: item.id, collectionID: collection.id)
+        ignoredIDs = space.layouts.layout(for: collection.id).ignoredItemIDs
         onChanged()
     }
 
@@ -2746,7 +2815,7 @@ private struct CollectionDetailView: View {
     private func remove(_ item: LibraryItem) {
         orderedItems.removeAll { $0.id == item.id }
         ignoredIDs.remove(item.id)
-        CollectionLayoutStore.toggleIgnoredIfNeeded(
+        space.layouts.toggleIgnoredIfNeeded(
             itemID: item.id,
             collectionID: collection.id,
             shouldIgnore: false
@@ -2757,7 +2826,7 @@ private struct CollectionDetailView: View {
 
     /// 持久化当前剧集顺序并通知首页刷新。
     private func persistOrder() {
-        CollectionLayoutStore.saveOrder(orderedItems, collectionID: collection.id)
+        space.layouts.saveOrder(orderedItems, collectionID: collection.id)
         onChanged()
     }
 
@@ -2801,15 +2870,16 @@ struct MediaRequestCredential: Codable {
 }
 
 /// 媒体库的本地持久化。M0 用 UserDefaults，M1 换成 SQLite（docs/02 §5）。
-enum LibraryStore {
-    private static let key = "library.items"
-    private static let parserVersionKey = "library.title-parser-version"
-    private static let parserVersion = 2
+struct LibraryStore: Sendable {
+    let storage: MediaStorage
+    private let key = "library.items"
+    private let parserVersionKey = "library.title-parser-version"
+    private let parserVersion = 2
 
     /// 读取媒体库，保留重复 ID 的首个原始条目，并按需刷新旧命名元数据；不删除媒体文件。
     /// - Returns: 当前媒体库条目。
-    static func load() -> [LibraryItem] {
-        guard let data = UserDefaults.standard.data(forKey: key),
+    func load() -> [LibraryItem] {
+        guard let data: Data = storage.value(forKey: key),
               let items = try? JSONDecoder().decode([LibraryItem].self, from: data) else {
             return []
         }
@@ -2818,12 +2888,12 @@ enum LibraryStore {
         if uniqueItems.count != items.count {
             save(uniqueItems, schedulesCloudPush: false)
         }
-        guard UserDefaults.standard.integer(forKey: parserVersionKey) < parserVersion else {
+        guard (storage.value(forKey: parserVersionKey) ?? 0) < parserVersion else {
             return uniqueItems
         }
         let refreshed = uniqueItems.map { $0.refreshingParsedMetadata() }
         save(refreshed, schedulesCloudPush: false)
-        UserDefaults.standard.set(parserVersion, forKey: parserVersionKey)
+        storage.set(parserVersion, forKey: parserVersionKey)
         return refreshed
     }
 
@@ -2831,17 +2901,17 @@ enum LibraryStore {
     /// - Parameters:
     ///   - items: 当前媒体库快照。
     ///   - schedulesCloudPush: 是否安排 iCloud 上传。
-    static func save(_ items: [LibraryItem], schedulesCloudPush: Bool = true) {
+    func save(_ items: [LibraryItem], schedulesCloudPush: Bool = true) {
         guard let data = try? JSONEncoder().encode(items) else { return }
-        UserDefaults.standard.set(data, forKey: key)
-        if schedulesCloudPush {
+        storage.set(data, forKey: key)
+        if schedulesCloudPush && !storage.isPrivate {
             Task { @MainActor in CloudSyncStore.shared.noteLocalChange() }
         }
     }
 
     /// 导出可跨设备访问的网络媒体库索引，本地安全书签不会进入 iCloud。
     /// - Returns: 网络媒体条目的 JSON 数据。
-    static func exportCloudData() -> Data? {
+    func exportCloudData() -> Data? {
         try? JSONEncoder().encode(load().filter { $0.remoteURLString != nil })
     }
 
@@ -2849,7 +2919,7 @@ enum LibraryStore {
     /// - Parameters:
     ///   - data: 云端网络媒体条目 JSON。
     ///   - profileIDMap: 云端媒体源 ID 到本机媒体源 ID 的映射。
-    static func importCloudData(_ data: Data?, profileIDMap: [String: String]) {
+    func importCloudData(_ data: Data?, profileIDMap: [String: String]) {
         guard let data,
               let cloudItems = try? JSONDecoder().decode([LibraryItem].self, from: data) else { return }
         let localItems = load().filter { $0.remoteURLString == nil }
@@ -2865,25 +2935,27 @@ enum LibraryStore {
 }
 
 /// 媒体收藏的轻量本地存储，只保存条目 ID。
-enum LibraryFavoriteStore {
-    private static let key = "library.favorite-ids.v1"
+struct LibraryFavoriteStore: Sendable {
+    let storage: MediaStorage
+    private let key = "library.favorite-ids.v1"
 
     /// 读取全部收藏条目 ID。
     /// - Returns: 尚无收藏时返回空集合。
-    static func load() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    func load() -> Set<String> {
+        Set(storage.value(forKey: key) as [String]? ?? [])
     }
 
     /// 保存全部收藏条目 ID。
     /// - Parameter ids: 当前收藏集合。
-    static func save(_ ids: Set<String>) {
-        UserDefaults.standard.set(Array(ids).sorted(), forKey: key)
+    func save(_ ids: Set<String>) {
+        storage.set(Array(ids).sorted(), forKey: key)
+        guard !storage.isPrivate else { return }
         Task { @MainActor in CloudSyncStore.shared.noteLocalChange() }
     }
 
     /// 从 iCloud 快照替换收藏集合，不触发反向上传。
     /// - Parameter ids: 云端收藏条目 ID。
-    static func applyCloudValue(_ ids: Set<String>) {
-        UserDefaults.standard.set(Array(ids).sorted(), forKey: key)
+    func applyCloudValue(_ ids: Set<String>) {
+        storage.set(Array(ids).sorted(), forKey: key)
     }
 }

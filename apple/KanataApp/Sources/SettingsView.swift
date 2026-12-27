@@ -4,7 +4,11 @@ import UIKit
 
 /// 设置页：网关配置与源状态（FR-SET-001 / FR-SET-002）
 struct SettingsView: View {
+    let space: MediaSpace
     let usesParentNavigation: Bool
+    let onRestoreDemo: (() -> String)?
+    @State private var demoResult: String?
+    @State private var demoPlaying: LibraryItem?
     @Environment(AppSettings.self) private var settings
     @Environment(CloudSyncStore.self) private var cloudSync
     @Environment(\.dismiss) private var dismiss
@@ -45,8 +49,11 @@ struct SettingsView: View {
 
     /// 创建设置界面；Apple TV 可沿用媒体库导航栈作为独立页面。
     /// - Parameter usesParentNavigation: 是否由外层 NavigationStack 提供返回操作。
-    init(usesParentNavigation: Bool = false) {
+    init(space: MediaSpace, usesParentNavigation: Bool = false, onRestoreDemo: (() -> String)? = nil) {
+        self.space = space
+        _selectedCategory = State(initialValue: space.isPrivate ? .privacy : .appearance)
         self.usesParentNavigation = usesParentNavigation
+        self.onRestoreDemo = onRestoreDemo
     }
 
     private enum ClearTarget {
@@ -76,6 +83,7 @@ struct SettingsView: View {
         case appearance = "外观"
         case danmaku = "弹幕与账户"
         case subtitles = "字幕"
+        case privacy = "隐私空间"
         case storage = "同步与存储"
         case about = "关于与支持"
 
@@ -85,6 +93,7 @@ struct SettingsView: View {
             case .appearance: "paintpalette"
             case .danmaku: "text.bubble"
             case .subtitles: "captions.bubble"
+            case .privacy: "lock.shield"
             case .storage: "externaldrive"
             case .about: "info.circle"
             }
@@ -94,6 +103,7 @@ struct SettingsView: View {
             case .appearance: "选择让你看得舒服的色彩与外观。"
             case .danmaku: "管理弹幕渠道、连接与登录凭据。"
             case .subtitles: "为影片找到合适的语言。"
+            case .privacy: "只在本机保存独立的媒体库和观看记录。"
             case .storage: "让观看进度随设备同步，按需管理空间。"
             case .about: "一个免费、开放的私人影院。"
             }
@@ -115,6 +125,9 @@ struct SettingsView: View {
         @Bindable var cloudSync = cloudSync
         return settingsLayout {
             KanataSettingsForm {
+                if selectedCategory == .privacy {
+                    PrivacySettings()
+                }
                 if selectedCategory == .appearance {
                 Section("外观与个性化") {
                     VStack(alignment: .leading, spacing: 12) {
@@ -176,6 +189,16 @@ struct SettingsView: View {
 
                 }
                 if selectedCategory == .danmaku {
+                if !space.isPrivate { demoSection }
+                if !settings.isFullFeatureAccessEnabled {
+                    Section("在线平台来源（可选）") {
+                        Button("启用平台来源与账户选项") {
+                            settings.enableFullFeatureAccess()
+                        }
+                        Text("启用后可按作品搜索平台弹幕，也可以连接自己的第三方账户。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 if settings.isFullFeatureAccessEnabled {
                     Section("平台弹幕来源") {
                         Toggle(isOn: $settings.builtInPublicSourcesEnabled) {
@@ -216,12 +239,12 @@ struct SettingsView: View {
                         }
                         .buttonStyle(KanataSecondaryButtonStyle())
                         if let builtInSourceResult {
-                            Text(builtInSourceResult).font(.caption).foregroundStyle(.secondary)
+                            Text(builtInSourceResult).font(.footnote).foregroundStyle(.secondary)
                         }
                     }
                 }
 
-                Section("弹弹play 渠道（自配置）") {
+                Section("弹弹play 渠道（可选、自配置）") {
                     LabeledContent("AppID") {
                         TextField("请输入开放平台 AppID", text: $settings.dandanplayAppID)
                             .multilineTextAlignment(.trailing)
@@ -255,9 +278,9 @@ struct SettingsView: View {
                         }
                     }
                     if let dandanplayChannelResult {
-                        Text(dandanplayChannelResult).font(.caption).foregroundStyle(.secondary)
+                        Text(dandanplayChannelResult).font(.footnote).foregroundStyle(.secondary)
                     }
-                    Text("Kanata 不内置或代填弹弹play凭据。AppID 与 AppSecret 由用户自行申请，并仅保存在当前设备的 Keychain。")
+                    Text("仅在接入弹弹play开放平台时填写 AppID 和 AppSecret。凭据保存在本机钥匙串。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -281,7 +304,7 @@ struct SettingsView: View {
                         }
                         .buttonStyle(KanataSecondaryButtonStyle())
                         if let compatibleDanmakuResult {
-                            Text(compatibleDanmakuResult).font(.caption).foregroundStyle(.secondary)
+                            Text(compatibleDanmakuResult).font(.footnote).foregroundStyle(.secondary)
                         }
                         Text("填写自己部署的弹弹play兼容聚合服务地址，搜索时可获得该服务接入的更多平台弹幕。留空则不使用。")
                             .font(.caption)
@@ -291,6 +314,7 @@ struct SettingsView: View {
 
                 }
                 if selectedCategory == .subtitles {
+                if !space.isPrivate { demoSection }
                 Section("在线字幕") {
                     KanataRowLabel(
                         title: "OpenSubtitles",
@@ -323,7 +347,7 @@ struct SettingsView: View {
                 if selectedCategory == .danmaku {
                 Section("扩展弹幕网关（可选）") {
                     LabeledContent("网关地址") {
-                        TextField("http://192.168.1.7:9321", text: $settings.gatewayURLString)
+                        TextField("可选：填写自己的网关网址", text: $settings.gatewayURLString)
                             .multilineTextAlignment(.trailing)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -347,7 +371,7 @@ struct SettingsView: View {
                     .buttonStyle(KanataSecondaryButtonStyle())
                     .disabled(isTesting)
                     if let testResult {
-                        Text(testResult).font(.caption).foregroundStyle(.secondary)
+                        Text(testResult).font(.footnote).foregroundStyle(.secondary)
                     }
                     Text("用于连接自托管聚合接口及扩展来源。未配置时不影响设备上的其他弹幕渠道。")
                         .font(.caption)
@@ -408,48 +432,56 @@ struct SettingsView: View {
                             }
                         }
                         if let bilibiliResult {
-                            Text(bilibiliResult).font(.caption).foregroundStyle(.secondary)
+                            Text(bilibiliResult).font(.footnote).foregroundStyle(.secondary)
                         }
                     }
                 }
 
                 }
                 if selectedCategory == .storage {
-                Section("iCloud 同步") {
-                    Toggle(isOn: $cloudSync.isEnabled) {
-                        settingsLabel("跨设备同步", symbol: "icloud")
+                if space.isPrivate {
+                    Section("仅限本机") {
+                        Text("隐私空间的媒体源、进度和收藏不参与 iCloud 同步。")
+                            .foregroundStyle(.secondary)
                     }
-                    if cloudSync.isEnabled {
-                        Button {
-                            Task { await cloudSync.syncNow() }
-                        } label: {
-                            HStack {
-                                Label("立即同步", systemImage: "arrow.triangle.2.circlepath.icloud")
-                                if cloudSync.isSyncing { Spacer(); ProgressView() }
-                            }
+                } else {
+                    Section("iCloud 同步") {
+                        Toggle(isOn: $cloudSync.isEnabled) {
+                            settingsLabel("跨设备同步", symbol: "icloud")
                         }
-                        .buttonStyle(KanataSecondaryButtonStyle())
-                        .disabled(cloudSync.isSyncing)
-                        if let lastSyncAt = cloudSync.lastSyncAt {
-                            LabeledContent("最近同步") {
-                                Text(lastSyncAt.formatted(date: .abbreviated, time: .shortened))
+                        if cloudSync.isEnabled {
+                            Button {
+                                Task { await cloudSync.syncNow() }
+                            } label: {
+                                HStack {
+                                    Label("立即同步", systemImage: "arrow.triangle.2.circlepath.icloud")
+                                    if cloudSync.isSyncing { Spacer(); ProgressView() }
+                                }
+                            }
+                            .buttonStyle(KanataSecondaryButtonStyle())
+                            .disabled(cloudSync.isSyncing)
+                            if let lastSyncAt = cloudSync.lastSyncAt {
+                                LabeledContent("最近同步") {
+                                    Text(lastSyncAt.formatted(date: .abbreviated, time: .shortened))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let statusMessage = cloudSync.statusMessage {
+                                Text(statusMessage)
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        if let statusMessage = cloudSync.statusMessage {
-                            Text(statusMessage)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("同步普通媒体库、媒体源地址、观看进度、收藏和弹幕偏好。密码、令牌和本地文件留在本机。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Text("同步网络媒体库、媒体源地址、播放进度、收藏、剧集排序与忽略、弹幕匹配和显示偏好。密码、令牌与本地文件不会上传；新设备首次打开媒体源时可能需要重新登录。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
-
                 storageSection
                 }
                 if selectedCategory == .about {
+                if !space.isPrivate { demoSection }
+
                 Section("支持 Kanata") {
                     NavigationLink {
                         SponsorshipView()
@@ -495,7 +527,7 @@ struct SettingsView: View {
                     }
                     #if os(tvOS)
                     Text("选择入口后可用手机扫描二维码打开对应页面。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(.secondary)
                     #endif
                 }
 
@@ -515,7 +547,7 @@ struct SettingsView: View {
         }
             .tint(settings.accentTheme.accent)
             .background { KanataAmbientBackground() }
-            .navigationTitle("设置")
+            .navigationTitle(space.isPrivate ? "隐私空间设置" : "设置")
             .kanataInlineNavigationTitle()
             .toolbar {
                 if !usesParentNavigation {
@@ -527,6 +559,9 @@ struct SettingsView: View {
                 }
             }
             .task { await refreshStorageUsage() }
+            .fullScreenCover(item: $demoPlaying) { item in
+                PlayerScreen(space: space, items: [item], initialItemID: item.id)
+            }
             #if os(iOS)
             .onAppear { selectedIconName = UIApplication.shared.alternateIconName }
             #endif
@@ -567,6 +602,38 @@ struct SettingsView: View {
             } message: {
                 Text("完整功能与弹幕功能已开启。")
             }
+    }
+
+    /// 在相关设置页提供同一演示入口，复用正常播放器、弹幕与字幕控件。
+    private var demoSection: some View {
+        Section("无需账号的演示体验") {
+            Button(action: startDemoExperience) {
+                KanataRowLabel(
+                    title: "体验演示：视频、弹幕与字幕",
+                    detail: "有声原创媒体 · 离线可用 · 无需服务器或登录",
+                    symbol: "play.rectangle"
+                )
+            }
+            .disabled(onRestoreDemo == nil)
+            Text("进入实际播放器后，可开关弹幕、调整字号和时间偏移、切换中英文字幕，并使用倍速、进度及画面设置。第三方配置均为可选。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("恢复演示资源") { demoResult = onRestoreDemo?() }
+                .disabled(onRestoreDemo == nil)
+            Text("演示视频可在媒体库中手动删除，删除后不会自动恢复。")
+                .font(.footnote).foregroundStyle(.secondary)
+            if let demoResult {
+                Text(demoResult).font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 明确请求恢复演示资源后打开真实播放器；失败时保留恢复操作的错误提示。
+    private func startDemoExperience() {
+        demoResult = onRestoreDemo?()
+        guard let item = space.library.load().first(where: DemoMediaStore.contains),
+              let url = item.resolveURL(), FileManager.default.fileExists(atPath: url.path) else { return }
+        space.progress.remove(for: item.mediaKey ?? url.absoluteString)
+        demoPlaying = item
     }
 
     /// 两端使用自适应主题网格，让所有主题直接可见。
@@ -625,8 +692,8 @@ struct SettingsView: View {
                 }
                 .frame(width: 330, height: viewportHeight, alignment: .topLeading)
                 .focusSection()
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(selectedCategory.rawValue).font(.title2.bold())
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(selectedCategory.rawValue).font(.title2.weight(.semibold))
                     Text(selectedCategory.detail).font(.callout).foregroundStyle(.secondary)
                     content()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -664,27 +731,28 @@ struct SettingsView: View {
             let rowSpacing: CGFloat = 14
             let rowPadding: CGFloat = 18
             #else
-            let iconWidth: CGFloat = 20
-            let rowSpacing: CGFloat = 7
-            let rowPadding: CGFloat = 10
+            let iconWidth: CGFloat = 18
+            let rowSpacing: CGFloat = 5
+            let rowPadding: CGFloat = 6
             #endif
             HStack(spacing: rowSpacing) {
                 Image(systemName: category.symbol).frame(width: iconWidth)
                 Text(category.rawValue)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 #if os(tvOS)
                 Spacer()
-                #endif
                 if selectedCategory == category {
                     Circle().fill(KanataTheme.accent).frame(width: 6, height: 6)
                 }
+                #endif
             }
             #if os(tvOS)
             .font(.system(size: 25, weight: .medium))
             #else
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.subheadline.weight(selectedCategory == category ? .semibold : .regular))
+            .foregroundStyle(selectedCategory == category ? KanataTheme.accent : Color.primary)
+            .frame(maxWidth: .infinity)
             #endif
             .padding(.horizontal, rowPadding)
             .frame(minHeight: 52)
@@ -692,6 +760,7 @@ struct SettingsView: View {
                         in: RoundedRectangle(cornerRadius: 16))
         }
         .kanataTVFocus(cornerRadius: 16)
+        .accessibilityAddTraits(selectedCategory == category ? .isSelected : [])
         #if os(tvOS)
         .focused($appearanceFocus, equals: .category(category))
         .onMoveCommand { direction in
@@ -851,7 +920,7 @@ struct SettingsView: View {
                 requestStorageClear(.importedDanmaku, hasFiles: localDanmakuUsage.fileCount > 0)
             }
             if let storageResult {
-                Text(storageResult).font(.caption).foregroundStyle(.secondary)
+                Text(storageResult).font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
@@ -1055,14 +1124,14 @@ struct SettingsView: View {
 
     /// 刷新在线缓存与用户导入弹幕的空间统计。
     private func refreshStorageUsage() async {
-        onlineCacheUsage = await DanmakuCacheStore.shared.usage()
-        localDanmakuUsage = await LocalDanmakuStore.shared.usage()
+        onlineCacheUsage = await space.cache.usage()
+        localDanmakuUsage = await space.localDanmaku.usage()
     }
 
     /// 应用新的在线缓存容量上限并立即裁剪旧文件。
     private func applyCacheLimit(_ megabytes: Int) async {
         do {
-            try await DanmakuCacheStore.shared.trim(to: Int64(megabytes) * 1024 * 1024)
+            try await space.cache.trim(to: Int64(megabytes) * 1024 * 1024)
             await refreshStorageUsage()
             storageResult = "缓存上限已更新"
         } catch {
@@ -1075,10 +1144,10 @@ struct SettingsView: View {
         do {
             switch target {
             case .onlineCache:
-                try await DanmakuCacheStore.shared.removeAll()
+                try await space.cache.removeAll()
                 storageResult = "在线缓存已清除"
             case .importedDanmaku:
-                try await LocalDanmakuStore.shared.removeAll()
+                try await space.localDanmaku.removeAll()
                 storageResult = "导入弹幕已全部删除"
             case .bilibiliCredential:
                 settings.clearBilibiliCredential()
@@ -1183,7 +1252,7 @@ private struct KanataResourceQRCodeView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if resource == .appStore {
                         Text("若当前地区尚未开放商店页面，可先使用 TestFlight 公测入口。")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 .frame(maxWidth: 540, alignment: .leading)

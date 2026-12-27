@@ -1,3 +1,4 @@
+import KanataCore
 import Foundation
 
 /// Kanata 可持久化的网络媒体源类型。
@@ -70,13 +71,14 @@ struct MediaSourceSecret: Codable, Sendable {
 }
 
 /// 网络媒体源历史记录；元数据存 UserDefaults，密码和令牌存 Keychain。
-enum MediaSourceProfileStore {
-    private static let storageKey = "media.source.profiles.v1"
+struct MediaSourceProfileStore: Sendable {
+    let storage: MediaStorage
+    private let storageKey = "media.source.profiles.v1"
 
     /// 读取按最近使用时间排序的全部连接记录。
     /// - Returns: 无记录或数据损坏时返回空数组。
-    static func load() -> [MediaSourceProfile] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+    func load() -> [MediaSourceProfile] {
+        guard let data: Data = storage.value(forKey: storageKey),
               let profiles = try? JSONDecoder().decode([MediaSourceProfile].self, from: data) else {
             return []
         }
@@ -92,7 +94,7 @@ enum MediaSourceProfileStore {
     ///   - rootPath: WebDAV 起始路径。
     ///   - secret: 密码、访问令牌和媒体服务器用户 ID。
     /// - Returns: 可直接加入首页的媒体源配置。
-    static func upsert(
+    func upsert(
         kind: MediaSourceKind,
         name: String,
         serverURL: URL,
@@ -109,7 +111,7 @@ enum MediaSourceProfileStore {
         }
         let id = existingIndex.map { profiles[$0].id } ?? UUID().uuidString
         let account = existingIndex.map { profiles[$0].credentialAccount }
-            ?? "media.source.\(kind.rawValue).\(UUID().uuidString)"
+            ?? (storage.isPrivate ? "private." : "") + "media.source.\(kind.rawValue).\(UUID().uuidString)"
         let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let profile = MediaSourceProfile(
             id: id,
@@ -143,7 +145,7 @@ enum MediaSourceProfileStore {
     ///   - rootPath: WebDAV 新起始目录。
     ///   - secret: 新凭证；传 nil 时沿用原 Keychain 内容。
     /// - Returns: 保持原 ID 的更新后配置。
-    static func update(
+    func update(
         _ profile: MediaSourceProfile,
         name: String,
         serverURL: URL,
@@ -180,7 +182,7 @@ enum MediaSourceProfileStore {
 
     /// 更新媒体源最近使用时间，让常用频道排在前面。
     /// - Parameter profile: 刚刚打开的媒体源。
-    static func touch(_ profile: MediaSourceProfile) {
+    func touch(_ profile: MediaSourceProfile) {
         var profiles = load()
         guard let index = profiles.firstIndex(where: { $0.id == profile.id }) else { return }
         profiles[index].updatedAt = Date()
@@ -189,7 +191,7 @@ enum MediaSourceProfileStore {
 
     /// 删除连接历史和对应 Keychain 凭证，不删除已经加入媒体库的视频。
     /// - Parameter profile: 要删除的媒体源。
-    static func remove(_ profile: MediaSourceProfile) {
+    func remove(_ profile: MediaSourceProfile) {
         var profiles = load()
         profiles.removeAll { $0.id == profile.id }
         persist(profiles)
@@ -207,20 +209,20 @@ enum MediaSourceProfileStore {
     /// 按稳定 ID 查找首页频道配置。
     /// - Parameter id: LibraryItem 保存的媒体源 ID。
     /// - Returns: 历史记录已删除时返回 nil。
-    static func profile(id: String) -> MediaSourceProfile? {
+    func profile(id: String) -> MediaSourceProfile? {
         load().first { $0.id == id }
     }
 
     /// 导出不含密码和令牌的媒体源配置供 iCloud 恢复。
     /// - Returns: 媒体源配置 JSON；编码失败时返回 nil。
-    static func exportCloudData() -> Data? {
+    func exportCloudData() -> Data? {
         try? JSONEncoder().encode(load())
     }
 
     /// 从 iCloud 合并非敏感媒体源配置，保留本机连接及其 Keychain 凭证关联。
     /// - Parameter data: 云端媒体源配置 JSON。
     /// - Returns: 云端媒体源 ID 到本机实际 ID 的映射。
-    static func importCloudData(_ data: Data?) -> [String: String] {
+    func importCloudData(_ data: Data?) -> [String: String] {
         guard let data,
               let cloudProfiles = try? JSONDecoder().decode([MediaSourceProfile].self, from: data) else {
             return [:]
@@ -298,7 +300,7 @@ enum MediaSourceProfileStore {
     /// 去掉服务器地址末尾斜杠，避免拼接 API 时产生双斜杠。
     /// - Parameter url: 用户输入的服务器地址。
     /// - Returns: 可稳定比较和保存的地址字符串。
-    private static func normalizedServerString(_ url: URL) -> String {
+    private func normalizedServerString(_ url: URL) -> String {
         let value = url.absoluteString
         return value.count > 1
             ? value.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
@@ -310,7 +312,7 @@ enum MediaSourceProfileStore {
     ///   - left: 本机媒体源。
     ///   - right: 云端媒体源。
     /// - Returns: 类型、规范化地址和用户名一致时返回 true。
-    private static func profilesMatch(_ left: MediaSourceProfile, _ right: MediaSourceProfile) -> Bool {
+    private func profilesMatch(_ left: MediaSourceProfile, _ right: MediaSourceProfile) -> Bool {
         left.kind == right.kind
             && left.serverURLString.caseInsensitiveCompare(right.serverURLString) == .orderedSame
             && left.username.caseInsensitiveCompare(right.username) == .orderedSame
@@ -320,13 +322,13 @@ enum MediaSourceProfileStore {
     /// - Parameters:
     ///   - profiles: 最新连接列表。
     ///   - schedulesCloudPush: 是否安排 iCloud 上传。
-    private static func persist(
+    private func persist(
         _ profiles: [MediaSourceProfile],
         schedulesCloudPush: Bool = true
     ) {
         guard let data = try? JSONEncoder().encode(profiles) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
-        if schedulesCloudPush {
+        storage.set(data, forKey: storageKey)
+        if schedulesCloudPush && !storage.isPrivate {
             Task { @MainActor in CloudSyncStore.shared.noteLocalChange() }
         }
     }

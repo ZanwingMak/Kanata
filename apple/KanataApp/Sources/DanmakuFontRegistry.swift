@@ -71,11 +71,16 @@ enum DanmakuFontRegistry {
         return name
     }
 
-    /// 构建应用支持目录中的字体存储位置。
+    /// 构建字体存储位置；tvOS 使用可写的缓存目录。
     /// - Returns: 已创建的字体目录。
     private static func fontsDirectory() throws -> URL {
+        #if os(tvOS)
+        let storage: FileManager.SearchPathDirectory = .cachesDirectory
+        #else
+        let storage: FileManager.SearchPathDirectory = .applicationSupportDirectory
+        #endif
         let root = try FileManager.default.url(
-            for: .applicationSupportDirectory,
+            for: storage,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true

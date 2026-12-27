@@ -748,7 +748,7 @@ struct KanataRowLabel: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(tint.opacity(0.22), lineWidth: 1)
                 }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     #if os(tvOS)
                     .font(.system(size: 27, weight: .semibold))
@@ -761,10 +761,11 @@ struct KanataRowLabel: View {
                         #if os(tvOS)
                         .font(.system(size: 21))
                         #else
-                        .font(.caption)
+                        .font(.footnote)
                         #endif
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)

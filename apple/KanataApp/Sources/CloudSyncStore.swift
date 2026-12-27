@@ -181,20 +181,20 @@ final class CloudSyncStore {
             return false
         }
         isApplyingCloudValue = true
-        let profileIDMap = MediaSourceProfileStore.importCloudData(payload.mediaSourceProfiles)
-        LibraryStore.importCloudData(payload.mediaLibrary, profileIDMap: profileIDMap)
-        PlaybackProgressStore.importData(payload.playbackProgress)
-        CollectionLayoutStore.importData(payload.collectionLayouts)
-        OffsetStore.importData(payload.danmakuOffsets)
-        DanmakuBindingStore.importData(payload.danmakuBindings)
-        LibraryFavoriteStore.applyCloudValue(Set(payload.favoriteIDs))
+        let profileIDMap = MediaSpace.normal.profiles.importCloudData(payload.mediaSourceProfiles)
+        MediaSpace.normal.library.importCloudData(payload.mediaLibrary, profileIDMap: profileIDMap)
+        MediaSpace.normal.progress.importData(payload.playbackProgress)
+        MediaSpace.normal.layouts.importData(payload.collectionLayouts)
+        MediaSpace.normal.offsets.importData(payload.danmakuOffsets)
+        MediaSpace.normal.bindings.importData(payload.danmakuBindings)
+        MediaSpace.normal.favorites.applyCloudValue(Set(payload.favoriteIDs))
         if let config = payload.danmakuConfig {
             settings.applyCloudDanmakuConfig(config)
         }
         isApplyingCloudValue = false
         defaults.set(payload.updatedAt.timeIntervalSince1970, forKey: localUpdatedAtKey)
         rememberSync(at: Date())
-        let itemCount = LibraryStore.load().filter { $0.remoteURLString != nil }.count
+        let itemCount = MediaSpace.normal.library.load().filter { $0.remoteURLString != nil }.count
         statusMessage = "已从 iCloud 更新 · \(itemCount) 个网络视频"
         NotificationCenter.default.post(name: .kanataCloudDataDidChange, object: nil)
         return true
@@ -212,14 +212,14 @@ final class CloudSyncStore {
         let payload = CloudSyncPayload(
             version: 2,
             updatedAt: now,
-            playbackProgress: PlaybackProgressStore.exportData(),
-            collectionLayouts: CollectionLayoutStore.exportData(),
-            danmakuOffsets: OffsetStore.exportData(),
-            favoriteIDs: Array(LibraryFavoriteStore.load()).sorted(),
+            playbackProgress: MediaSpace.normal.progress.exportData(),
+            collectionLayouts: MediaSpace.normal.layouts.exportData(),
+            danmakuOffsets: MediaSpace.normal.offsets.exportData(),
+            favoriteIDs: Array(MediaSpace.normal.favorites.load()).sorted(),
             danmakuConfig: settings?.danmakuConfig,
-            mediaLibrary: LibraryStore.exportCloudData(),
-            mediaSourceProfiles: MediaSourceProfileStore.exportCloudData(),
-            danmakuBindings: DanmakuBindingStore.exportData()
+            mediaLibrary: MediaSpace.normal.library.exportCloudData(),
+            mediaSourceProfiles: MediaSpace.normal.profiles.exportCloudData(),
+            danmakuBindings: MediaSpace.normal.bindings.exportData()
         )
         guard let data = try? JSONEncoder().encode(payload) else {
             statusMessage = "iCloud 同步失败：无法编码同步资料"
@@ -234,7 +234,7 @@ final class CloudSyncStore {
         cloudStore.synchronize()
         defaults.set(now.timeIntervalSince1970, forKey: localUpdatedAtKey)
         rememberSync(at: now)
-        let itemCount = LibraryStore.load().filter { $0.remoteURLString != nil }.count
+        let itemCount = MediaSpace.normal.library.load().filter { $0.remoteURLString != nil }.count
         statusMessage = "已同步到 iCloud · \(itemCount) 个网络视频"
     }
 

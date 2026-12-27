@@ -297,11 +297,11 @@ private final class TVMediaSourcePairingServer {
     private var server: TVPairingHTTPServer?
 
     /// 启动一次新的随机令牌配对会话。
-    func start() {
+    func start(space: MediaSpace) {
         guard server == nil else { return }
         do {
             let value = try TVPairingHTTPServer { [weak self] payload in
-                await self?.connect(payload) ?? (false, "配对已结束，请重新扫码。")
+                await self?.connect(payload, space: space) ?? (false, "配对已结束，请重新扫码。")
             }
             server = value
             value.start { [weak self] result in
@@ -335,7 +335,7 @@ private final class TVMediaSourcePairingServer {
 
     /// 验证手机提交的凭证，成功后写入媒体源历史和 Keychain。
     /// - Parameter payload: 手机表单提交的结构化配置。
-    private func connect(_ payload: TVMediaSourcePairingPayload) async -> (Bool, String) {
+    private func connect(_ payload: TVMediaSourcePairingPayload, space: MediaSpace) async -> (Bool, String) {
         guard savedProfile == nil else { return (false, "当前配对已完成，请在电视上重新打开手机配置。") }
         guard !isConnecting else { return (false, "电视正在测试上一份配置，请稍后再试。") }
         guard let url = payload.serverURL() else {
@@ -370,7 +370,8 @@ private final class TVMediaSourcePairingServer {
                 throw MediaSourceError.invalidResponse
             }
             let displayName = payload.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            let profile = try MediaSourceProfileStore.upsert(
+            guard !space.locked, server != nil else { return (false, "配对已结束") }
+            let profile = try space.profiles.upsert(
                 kind: payload.kind,
                 name: displayName.isEmpty ? "\(payload.kind.title) · \(url.host ?? "服务器")" : displayName,
                 serverURL: url,
@@ -432,6 +433,7 @@ private final class TVMediaSourcePairingServer {
 
 /// Apple TV 独立扫码配置页，避免使用遥控器填写长地址和密码。
 struct TVMediaSourcePairingView: View {
+    let space: MediaSpace
     let onSaved: () -> Void
     @State private var pairing = TVMediaSourcePairingServer()
 
@@ -467,7 +469,7 @@ struct TVMediaSourcePairingView: View {
         }
         .padding(50)
         .navigationTitle("手机配置")
-        .task { pairing.start() }
+        .task { pairing.start(space: space) }
         .onDisappear {
             if pairing.savedProfile != nil { onSaved() }
             pairing.stop()

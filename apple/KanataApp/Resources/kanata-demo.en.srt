@@ -1,0 +1,35 @@
+1
+00:00:00,000 --> 00:00:04,000
+Between mountains and sea · A Kanata original
+
+2
+00:00:04,000 --> 00:00:08,000
+Explore the real player offline, without an account.
+
+3
+00:00:08,000 --> 00:00:12,000
+Adjust comment size, speed and display area.
+
+4
+00:00:12,000 --> 00:00:16,000
+Pause, seek or change playback speed.
+
+5
+00:00:16,000 --> 00:00:20,000
+Choose Chinese, English or turn subtitles off.
+
+6
+00:00:20,000 --> 00:00:24,000
+Customize subtitle appearance and timing.
+
+7
+00:00:24,000 --> 00:00:28,000
+Bring your own video, subtitles and comments.
+
+8
+00:00:28,000 --> 00:00:32,000
+Delete or restore this demo whenever you like.
+
+9
+00:00:32,000 --> 00:00:36,000
+Thank you for trying Kanata.

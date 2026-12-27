@@ -106,6 +106,7 @@ final class DanmakuCanvasBridge {
 struct VideoSurface: UIViewRepresentable {
     let player: AVPlayer?
     let videoGravity: AVLayerVideoGravity
+    let allowsPictureInPicture: Bool
     let controller: PlayerSurfaceController
 
     /// 内部视图：让 AVPlayerLayer 成为 layerClass，随视图自动布局
@@ -161,7 +162,7 @@ struct VideoSurface: UIViewRepresentable {
         let view = PlayerContainerView()
         view.backgroundColor = .black
         view.playerLayer.videoGravity = videoGravity
-        controller.attach(view)
+        if allowsPictureInPicture { controller.attach(view) }
         return view
     }
 
@@ -172,7 +173,7 @@ struct VideoSurface: UIViewRepresentable {
         if uiView.playerLayer.videoGravity != videoGravity {
             uiView.playerLayer.videoGravity = videoGravity
         }
-        uiView.preparePictureInPicture()
+        if allowsPictureInPicture { uiView.preparePictureInPicture() }
     }
 }
 

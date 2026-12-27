@@ -845,6 +845,7 @@ private struct TVPlayerQuickSettingsPanel: View {
 
 /// Apple TV 播放页底部的横向分集玻璃架。
 private struct TVPlayerEpisodeShelf: View {
+    @Environment(MediaSpace.self) private var space
     let items: [LibraryItem]
     let currentItemID: String
     let isPlaying: Bool
@@ -961,7 +962,7 @@ private struct TVPlayerEpisodeShelf: View {
     /// - Returns: 填满分集卡片的海报视图。
     @ViewBuilder
     private func episodeArtwork(_ item: LibraryItem) -> some View {
-        if let value = item.artworkURLString, let url = URL(string: value) {
+        if !space.isPrivate, let value = item.artworkURLString, let url = URL(string: value) {
             AsyncImage(url: url) { image in
                 image.resizable().scaledToFill()
             } placeholder: {
@@ -1028,13 +1029,14 @@ private enum PlayerGestureMode {
 
 /// 播放页。视频、弹幕、控制三层叠加。
 struct PlayerScreen: View {
+    let space: MediaSpace
     let items: [LibraryItem]
     private let onDismissPlayer: (() -> Void)?
     @Environment(AppSettings.self) private var settings
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var viewModel = PlayerViewModel()
+    @State private var viewModel: PlayerViewModel
     @State private var canvasBridge = DanmakuCanvasBridge()
     @State private var surfaceController = PlayerSurfaceController()
     @State private var isShowingControls = true
@@ -1092,11 +1094,15 @@ struct PlayerScreen: View {
     ///   - items: 同一合集的有序媒体条目，单视频时只有一项。
     ///   - initialItemID: 用户点击的起始条目 ID。
     init(
+        space: MediaSpace,
         items: [LibraryItem],
         initialItemID: String,
         onDismissPlayer: (() -> Void)? = nil
     ) {
-        let playable = items.filter { $0.resolveURL() != nil }
+        self.space = space
+        _viewModel = State(initialValue: PlayerViewModel(space: space))
+        _queueMode = State(initialValue: space.continuous ? .continuous : .stop)
+        let playable = items.filter { $0.resolveURL(in: space) != nil }
         let values = playable.isEmpty ? items : playable
         self.items = values
         self.onDismissPlayer = onDismissPlayer
@@ -1126,6 +1132,7 @@ struct PlayerScreen: View {
                 VideoSurface(
                     player: viewModel.player,
                     videoGravity: scalingMode.gravity,
+                    allowsPictureInPicture: !space.isPrivate,
                     controller: surfaceController
                 )
             }
@@ -1387,8 +1394,8 @@ struct PlayerScreen: View {
             subtitleVideoFileName: activeItem.displayName,
             subtitleSearchSeason: activeItem.season,
             subtitleSearchEpisode: activeItem.episode ?? activeItem.collectionIndex,
-            subtitleSourceProfile: activeItem.sourceProfileID.flatMap { MediaSourceProfileStore.profile(id: $0) },
-            subtitleVideoURL: activeItem.resolveURL(),
+            subtitleSourceProfile: activeItem.sourceProfileID.flatMap { space.profiles.profile(id: $0) },
+            subtitleVideoURL: activeItem.resolveURL(in: space),
             subtitleServerItemID: activeItem.serverItemID,
             externalSubtitleEnabled: $isExternalSubtitleEnabled,
             externalSubtitleOffset: $externalSubtitleOffset,
@@ -3018,13 +3025,13 @@ struct PlayerScreen: View {
         selectedOnlineSubtitleFileID = nil
         externalSubtitleOffset = 0
         subtitleFetchTask?.cancel()
-        skipSegment = PlaybackSkipSegmentStore.segment(for: skipSegmentKey)
+        skipSegment = space.segments.segment(for: skipSegmentKey)
         currentTime = 0
         pendingSeekTarget = nil
         isSeeking = false
         isPlaying = false
-        let directURL = activeItem.resolveURL()
-        let compatibilityURL = activeItem.compatibilityPlaybackURL()
+        let directURL = activeItem.resolveURL(in: space)
+        let compatibilityURL = activeItem.compatibilityPlaybackURL(in: space)
         let url: URL?
         switch playbackRouteMode {
         case .automatic:
@@ -3044,13 +3051,16 @@ struct PlayerScreen: View {
             }
             return
         }
-        scheduleExternalSubtitleDiscovery(for: directURL ?? url)
+        if DemoMediaStore.contains(activeItem) {
+            settings.danmakuConfig.enabled = true
+        }
+        if space.autoSubtitles { scheduleExternalSubtitleDiscovery(for: directURL ?? url) }
         wireCallbacks()
         await viewModel.open(
             url: url,
             displayName: automaticMatchName,
             settings: settings,
-            requestHeaders: activeItem.requestHeaders(),
+            requestHeaders: activeItem.requestHeaders(in: space),
             mediaFileName: activeItem.displayName,
             forceUniversalPlayer: forcesUniversalPlayer,
             progressKey: activeItem.mediaKey,
@@ -3065,6 +3075,7 @@ struct PlayerScreen: View {
                 identifier: activeItem.id
             )
         )
+        guard !space.locked, !Task.isCancelled else { return }
         if case .ready = viewModel.state {
             viewModel.play()
             isPlaying = true
@@ -3089,7 +3100,7 @@ struct PlayerScreen: View {
         }
         guard playbackRouteMode == .automatic,
               !isUsingCompatibilityStream,
-              activeItem.compatibilityPlaybackURL() != nil else { return }
+              activeItem.compatibilityPlaybackURL(in: space) != nil else { return }
         isUsingCompatibilityStream = true
         showOSD("原始文件不兼容，正在切换服务器转码…")
         Task { await openActiveItem() }
@@ -3097,7 +3108,7 @@ struct PlayerScreen: View {
 
     /// 当前媒体是否提供由媒体服务器生成的兼容播放地址。
     private var isCompatibilityAvailable: Bool {
-        activeItem.compatibilityPlaybackURL() != nil
+        activeItem.compatibilityPlaybackURL(in: space) != nil
     }
 
     /// 设置面板显示的实际播放路径。
@@ -3155,8 +3166,8 @@ struct PlayerScreen: View {
 
     /// 优先展示成功确认的搜索词，旧搜索词仅用于输入框，不影响自动匹配。
     private var savedDanmakuSearchTitle: String? {
-        DanmakuBindingStore.confirmedMatch(for: danmakuMatchKey)?.searchTitle
-            ?? DanmakuBindingStore.searchTitle(for: danmakuSearchTitleKey)
+        space.bindings.confirmedMatch(for: danmakuMatchKey)?.searchTitle
+            ?? space.bindings.searchTitle(for: danmakuSearchTitleKey)
     }
 
     /// 用媒体库的作品名、季号和集号生成匹配词，避免季目录或冗长文件名降低命中率。
@@ -3189,14 +3200,14 @@ struct PlayerScreen: View {
     private func updateSkipSegment(introEnd: Double? = nil, outroStart: Double? = nil) {
         if let introEnd { skipSegment.introEnd = max(introEnd, 0) }
         if let outroStart { skipSegment.outroStart = max(outroStart, 0) }
-        PlaybackSkipSegmentStore.save(skipSegment, for: skipSegmentKey)
+        space.segments.save(skipSegment, for: skipSegmentKey)
         showOSD(introEnd != nil ? "已记住片头结束位置" : "已记住片尾开始位置")
     }
 
     /// 清除当前合集保存的片头与片尾位置。
     private func clearSkipSegment() {
         skipSegment = PlaybackSkipSegment()
-        PlaybackSkipSegmentStore.save(skipSegment, for: skipSegmentKey)
+        space.segments.save(skipSegment, for: skipSegmentKey)
         showOSD("已清除片头片尾位置")
     }
 
@@ -3461,7 +3472,7 @@ struct PlayerScreen: View {
 
     /// 用户主动重新获取当前视频的同目录或媒体服务器字幕。
     private func fetchExternalSubtitles() {
-        guard let videoURL = activeItem.resolveURL() else {
+        guard let videoURL = activeItem.resolveURL(in: space) else {
             danmakuOperationError = ExternalSubtitleError.notFound.localizedDescription
             return
         }
@@ -3518,7 +3529,7 @@ struct PlayerScreen: View {
         if videoURL.isFileURL {
             resources = try localSubtitleResources(beside: videoURL)
         } else if let profileID = item.sourceProfileID,
-                  let profile = MediaSourceProfileStore.profile(id: profileID) {
+                  let profile = space.profiles.profile(id: profileID) {
             switch profile.kind {
             case .webDAV:
                 let values = try await WebDAVClient(profile: profile).subtitleFiles(
@@ -3582,7 +3593,7 @@ struct PlayerScreen: View {
         for item: LibraryItem
     ) -> ExternalSubtitleResource? {
         if let profileID = item.sourceProfileID,
-           let kind = MediaSourceProfileStore.profile(id: profileID)?.kind,
+           let kind = space.profiles.profile(id: profileID)?.kind,
            [.jellyfin, .emby, .plex].contains(kind) {
             return resources.first
         }
@@ -3698,7 +3709,7 @@ struct PlayerScreen: View {
         }
         var request = URLRequest(url: resource.url)
         resource.requestHeaders.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await space.session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ExternalSubtitleError.http(-1) }
         guard (200..<300).contains(http.statusCode) else { throw ExternalSubtitleError.http(http.statusCode) }
         return data
@@ -5505,6 +5516,7 @@ struct PlaybackOptionsPanel: View {
                 }
 
                 #if os(iOS)
+                if !viewModel.space.isPrivate {
                 Section("输出") {
                     Button {
                         closePanel()
@@ -5525,6 +5537,7 @@ struct PlaybackOptionsPanel: View {
                             .frame(maxWidth: .infinity, minHeight: 52)
                     }
                     .contentShape(Rectangle())
+                }
                 }
                 #endif
 

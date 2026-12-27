@@ -20,6 +20,7 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: Resources
     dependencies:
       - package: KSPlayer
         product: KSPlayer
@@ -36,8 +37,8 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIconAurora AppIconSunset"
         PRODUCT_NAME: Kanata
-        MARKETING_VERSION: "1.1.0"
-        CURRENT_PROJECT_VERSION: "65"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "71"
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
@@ -58,6 +59,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
+        NSFaceIDUsageDescription: "使用面容 ID 解锁本机的 Kanata 隐私空间"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UIBackgroundModes:
@@ -91,6 +93,7 @@ targets:
       - path: Sources
         excludes:
           - Info.plist
+      - path: Resources
     dependencies:
       - package: KSPlayer
         product: KSPlayer
@@ -105,8 +108,8 @@ targets:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_ENTITLEMENTS: Sources/Kanata.entitlements
         PRODUCT_NAME: Kanata
-        MARKETING_VERSION: "1.1.0"
-        CURRENT_PROJECT_VERSION: "65"
+        MARKETING_VERSION: "1.2.0"
+        CURRENT_PROJECT_VERSION: "71"
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "3"
         GENERATE_INFOPLIST_FILE: YES

@@ -1,3 +1,4 @@
+import KanataCore
 import Foundation
 
 #if os(iOS)
@@ -76,8 +77,9 @@ struct PlaybackMediaInfo: Equatable {
 }
 
 /// 本机断点续播存储；只保存轻量时间信息，不复制视频数据。
-enum PlaybackProgressStore {
-    private static let storageKey = "playback.progress.v1"
+struct PlaybackProgressStore: Sendable {
+    let storage: MediaStorage
+    private let storageKey = "playback.progress.v1"
     private static let secretQueryNames: Set<String> = ["_sid", "x-plex-token", "api_key", "apikey", "access_token", "token"]
 
     private struct Entry: Codable {
@@ -104,7 +106,7 @@ enum PlaybackProgressStore {
     ///   - mediaKey: 媒体稳定标识。
     ///   - duration: 当前探测到的视频时长。
     /// - Returns: 可恢复的位置；开头、片尾或记录过旧时返回 nil。
-    static func position(for mediaKey: String, duration: Double) -> Double? {
+    func position(for mediaKey: String, duration: Double) -> Double? {
         guard let entry = loadEntries()[mediaKey],
               Date().timeIntervalSince(entry.updatedAt) < 180 * 86_400,
               entry.position >= 15,
@@ -117,7 +119,7 @@ enum PlaybackProgressStore {
     /// 读取媒体库卡片需要的播放进度摘要。
     /// - Parameter mediaKey: 媒体稳定标识。
     /// - Returns: 仍处于有效续播区间的进度；无记录时返回 nil。
-    static func snapshot(for mediaKey: String) -> Snapshot? {
+    func snapshot(for mediaKey: String) -> Snapshot? {
         guard let entry = loadEntries()[mediaKey],
               Date().timeIntervalSince(entry.updatedAt) < 180 * 86_400,
               entry.position >= 5,
@@ -133,7 +135,7 @@ enum PlaybackProgressStore {
     }
 
     /// 一次解码媒体库所需的全部续播信息，避免每张卡片反复读取相同 JSON。
-    static func snapshots() -> [String: Snapshot] {
+    func snapshots() -> [String: Snapshot] {
         let now = Date()
         return loadEntries().compactMapValues { entry in
             guard now.timeIntervalSince(entry.updatedAt) < 180 * 86_400,
@@ -149,7 +151,7 @@ enum PlaybackProgressStore {
     ///   - position: 当前播放秒数。
     ///   - duration: 视频总时长。
     ///   - mediaKey: 媒体稳定标识。
-    static func save(position: Double, duration: Double, for mediaKey: String) {
+    func save(position: Double, duration: Double, for mediaKey: String) {
         guard position.isFinite, duration.isFinite, duration > 0 else { return }
         var entries = loadEntries()
         if position >= duration - 20 {
@@ -164,9 +166,14 @@ enum PlaybackProgressStore {
         persist(entries)
     }
 
+    /// 清除当前空间的续播记录，保留收藏和视频。
+    func clear() {
+        storage.removeObject(forKey: storageKey)
+    }
+
     /// 删除某个视频的断点记录。
     /// - Parameter mediaKey: 媒体稳定标识。
-    static func remove(for mediaKey: String) {
+    func remove(for mediaKey: String) {
         var entries = loadEntries()
         entries.removeValue(forKey: mediaKey)
         persist(entries)
@@ -174,13 +181,13 @@ enum PlaybackProgressStore {
 
     /// 导出 iCloud 同步使用的播放进度数据。
     /// - Returns: 当前进度字典的 JSON 数据；没有记录时也返回有效空字典。
-    static func exportData() -> Data? {
+    func exportData() -> Data? {
         try? JSONEncoder().encode(loadEntries())
     }
 
     /// 用 iCloud 快照替换本地播放进度。
     /// - Parameter data: JSON 编码的播放进度字典。
-    static func importData(_ data: Data?) {
+    func importData(_ data: Data?) {
         guard let data,
               let entries = try? JSONDecoder().decode([String: Entry].self, from: data) else { return }
         persist(normalizedEntries(entries), schedulesCloudPush: false)
@@ -199,10 +206,10 @@ enum PlaybackProgressStore {
     }
 
     /// 迁移旧版带临时会话参数的断点，同一媒体保留最近一次记录。
-    private static func normalizedEntries(_ entries: [String: Entry]) -> [String: Entry] {
+    private func normalizedEntries(_ entries: [String: Entry]) -> [String: Entry] {
         var result: [String: Entry] = [:]
         for (key, entry) in entries {
-            let stableKey = normalizedMediaKey(key)
+            let stableKey = Self.normalizedMediaKey(key)
             if let previous = result[stableKey], previous.updatedAt > entry.updatedAt { continue }
             result[stableKey] = entry
         }
@@ -211,13 +218,13 @@ enum PlaybackProgressStore {
 
     /// 从 UserDefaults 解码全部进度记录。
     /// - Returns: 解码失败时返回空字典。
-    private static func loadEntries() -> [String: Entry] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+    private func loadEntries() -> [String: Entry] {
+        guard let data: Data = storage.value(forKey: storageKey),
               let entries = try? JSONDecoder().decode([String: Entry].self, from: data) else {
             return [:]
         }
         let migrated = normalizedEntries(entries)
-        if migrated.count != entries.count || entries.keys.contains(where: { normalizedMediaKey($0) != $0 }) {
+        if migrated.count != entries.count || entries.keys.contains(where: { Self.normalizedMediaKey($0) != $0 }) {
             persist(migrated, schedulesCloudPush: false)
         }
         return migrated
@@ -225,13 +232,13 @@ enum PlaybackProgressStore {
 
     /// 编码并写入全部进度记录。
     /// - Parameter entries: 最新记录。
-    private static func persist(
+    private func persist(
         _ entries: [String: Entry],
         schedulesCloudPush: Bool = true
     ) {
         guard let data = try? JSONEncoder().encode(entries) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
-        if schedulesCloudPush {
+        storage.set(data, forKey: storageKey)
+        if schedulesCloudPush && !storage.isPrivate {
             Task { @MainActor in CloudSyncStore.shared.noteLocalChange() }
         }
     }
@@ -244,13 +251,14 @@ struct PlaybackSkipSegment: Codable, Equatable {
 }
 
 /// 本机片头片尾时间存储，按合集或节目标题复用到各分集。
-enum PlaybackSkipSegmentStore {
-    private static let storageKey = "playback.skip-segments.v1"
+struct PlaybackSkipSegmentStore: Sendable {
+    let storage: MediaStorage
+    private let storageKey = "playback.skip-segments.v1"
 
     /// 读取指定合集的跳过位置。
     /// - Parameter key: 合集 ID 或节目标题。
     /// - Returns: 已保存的片头片尾位置；无记录时返回空配置。
-    static func segment(for key: String) -> PlaybackSkipSegment {
+    func segment(for key: String) -> PlaybackSkipSegment {
         load()[key] ?? PlaybackSkipSegment()
     }
 
@@ -258,7 +266,7 @@ enum PlaybackSkipSegmentStore {
     /// - Parameters:
     ///   - segment: 最新片头片尾配置。
     ///   - key: 合集 ID 或节目标题。
-    static func save(_ segment: PlaybackSkipSegment, for key: String) {
+    func save(_ segment: PlaybackSkipSegment, for key: String) {
         var values = load()
         if segment.introEnd == nil, segment.outroStart == nil {
             values.removeValue(forKey: key)
@@ -266,13 +274,13 @@ enum PlaybackSkipSegmentStore {
             values[key] = segment
         }
         guard let data = try? JSONEncoder().encode(values) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
+        storage.set(data, forKey: storageKey)
     }
 
     /// 解码全部片头片尾记录。
     /// - Returns: 解码失败时返回空字典。
-    private static func load() -> [String: PlaybackSkipSegment] {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+    private func load() -> [String: PlaybackSkipSegment] {
+        guard let data: Data = storage.value(forKey: storageKey),
               let values = try? JSONDecoder().decode([String: PlaybackSkipSegment].self, from: data) else {
             return [:]
         }
