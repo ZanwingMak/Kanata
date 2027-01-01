@@ -380,7 +380,7 @@ private final class TVMediaSourcePairingServer {
                 secret: secret
             )
             savedProfile = profile
-            statusText = "“\(profile.name)”已连接并安全保存，可以返回媒体源列表"
+            statusText = "“\(profile.name)”已连接，可以返回媒体库"
             return (true, statusText)
         } catch {
             let detail = error is URLError ? "无法连接服务器，请检查地址、端口和网络。" : error.localizedDescription
@@ -438,37 +438,48 @@ struct TVMediaSourcePairingView: View {
     @State private var pairing = TVMediaSourcePairingServer()
 
     var body: some View {
-        VStack(spacing: 28) {
-            Text("用手机配置媒体源")
-                .font(.largeTitle.bold())
-            Text("手机与 Apple TV 连接同一可信 Wi‑Fi，扫码后可在浏览器填写。")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            if let image = pairing.qrImage {
-                Image(uiImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 360, height: 360)
-                    .padding(20)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            } else {
-                ProgressView()
-                    .controlSize(.large)
-                    .frame(width: 400, height: 400)
+        HStack(spacing: 100) {
+            VStack(alignment: .leading, spacing: 30) {
+                Text(pairing.savedProfile == nil ? "用手机配置媒体源" : "已添加媒体源")
+                    .font(.system(size: 54, weight: .semibold))
+                if pairing.savedProfile == nil {
+                    Text("将手机和 Apple TV 接入同一可信 Wi-Fi。\n用手机相机扫码，在浏览器中填写连接信息。")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.secondary)
+                        .lineSpacing(10)
+                }
+                Text(pairing.statusText)
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(pairing.savedProfile == nil ? .primary : KanataTheme.success)
+                    .padding(.top, 12)
+                if let url = pairing.pairingURL, pairing.savedProfile == nil {
+                    Text(url.absoluteString)
+                        .font(.system(size: 21).monospaced())
+                        .foregroundStyle(.secondary)
+                }
             }
-            Text(pairing.statusText)
-                .font(.headline)
-                .foregroundStyle(pairing.savedProfile == nil ? .primary : KanataTheme.success)
-                .multilineTextAlignment(.center)
-            if let url = pairing.pairingURL, pairing.savedProfile == nil {
-                Text(url.absoluteString)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            .frame(width: 800, alignment: .leading)
+            Group {
+                if pairing.savedProfile != nil {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 120, weight: .light))
+                        .foregroundStyle(KanataTheme.success)
+                } else if let image = pairing.qrImage {
+                    Image(uiImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .padding(28)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 20))
+                        .accessibilityLabel("手机配置二维码")
+                } else {
+                    ProgressView().controlSize(.large)
+                }
             }
+            .frame(width: 460, height: 460)
         }
-        .padding(50)
-        .navigationTitle("手机配置")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { KanataAmbientBackground() }
+        .toolbar(.hidden, for: .navigationBar)
         .task { pairing.start(space: space) }
         .onDisappear {
             if pairing.savedProfile != nil { onSaved() }

@@ -743,21 +743,10 @@ private struct TVPlayerQuickSettingsPanel: View {
     var body: some View {
         PlayerGlassEffectGroup(spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("播放选项")
-                            .font(.system(size: 30, weight: .bold))
-                        Text("常用设置无需离开画面")
-                            .font(.system(size: 20))
-                            .foregroundStyle(.white.opacity(0.62))
-                    }
-                    Spacer()
-                    Image(systemName: "ellipsis.circle.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(KanataTheme.accent)
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 6)
+                Text("播放选项")
+                    .font(.system(size: 30, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
 
                 Button(action: onCycleRate) {
                     quickMenuLabel(
@@ -795,8 +784,8 @@ private struct TVPlayerQuickSettingsPanel: View {
             }
         }
         .padding(24)
-        .frame(width: 460)
-        .playerGlassSurface(cornerRadius: 34, tint: Color.black.opacity(0.20))
+        .frame(width: 540)
+        .background(Color(white: 0.07).opacity(0.96), in: RoundedRectangle(cornerRadius: 26))
         .shadow(color: .black.opacity(0.30), radius: 28, y: 14)
         .focusSection()
         .onAppear(perform: focusInitialAction)
@@ -815,7 +804,7 @@ private struct TVPlayerQuickSettingsPanel: View {
                 .frame(width: 28)
             Text(title)
                 .font(.system(size: 25, weight: .medium))
-                .lineLimit(1)
+                .fixedSize()
             Spacer()
             if let value {
                 Text(value)
@@ -1154,7 +1143,9 @@ struct PlayerScreen: View {
             .ignoresSafeArea(.container, edges: .horizontal)
             .allowsHitTesting(false)
 
+            #if !os(tvOS)
             externalSubtitleOverlay(bottomInset: portrait ? 12 : (isShowingControls ? 112 : 38))
+            #endif
 
             interactionLayer
                 .disabled(isShowingPlaybackPanel || isShowingDanmakuPanel || isShowingPlaylist)
@@ -1178,6 +1169,8 @@ struct PlayerScreen: View {
                 }
             }
             #if os(tvOS)
+            externalSubtitleOverlay(bottomInset: shouldShowPlayerControls ? 322 : 64)
+                .padding(.trailing, isShowingTVQuickSettings ? 620 : 0)
             if isShowingPlaylist {
                 TVPlayerEpisodeShelf(
                     items: items,
@@ -1462,7 +1455,11 @@ struct PlayerScreen: View {
             VStack {
                 Spacer()
                 Text(cue.text)
+                    #if os(tvOS)
+                    .font(.system(size: 36, weight: .medium))
+                    #else
                     .font(.system(size: 22, weight: .semibold))
+                    #endif
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.white)
                     .shadow(color: .black, radius: 1.5, x: 0, y: 1)
@@ -1760,7 +1757,7 @@ struct PlayerScreen: View {
     private var tvControlsLayer: some View {
         ZStack {
             LinearGradient(
-                colors: [.clear, .clear, .black.opacity(0.14), .black.opacity(0.72)],
+                colors: [.black.opacity(0.36), .clear, .clear, .black.opacity(0.52), .black.opacity(0.92)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -1780,9 +1777,6 @@ struct PlayerScreen: View {
                         .onMoveCommand(perform: handleTVHeaderMove)
                         .accessibilityLabel("返回媒体库")
 
-                        Text("正在播放")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.8))
                         Spacer()
                     }
                 }
@@ -1797,7 +1791,7 @@ struct PlayerScreen: View {
 
                     HStack(spacing: 12) {
                         Text(timeLabel(currentTime))
-                            .frame(width: 78, alignment: .leading)
+                            .fixedSize()
                         TVSeekBar(
                             value: currentTime,
                             duration: max(viewModel.duration, 1),
@@ -1811,7 +1805,7 @@ struct PlayerScreen: View {
                         )
                         .focused($tvFocusedControl, equals: .progress)
                         Text(timeLabel(viewModel.duration))
-                            .frame(width: 78, alignment: .trailing)
+                            .fixedSize()
                     }
                     .font(.caption.monospacedDigit().weight(.semibold))
 
@@ -1821,9 +1815,7 @@ struct PlayerScreen: View {
                             Spacer()
                             tvPlaybackActionRow
                         }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
-                        .playerGlassSurface(cornerRadius: 40, tint: Color.black.opacity(0.24))
+                        .padding(.top, 12)
                     }
                     .focusSection()
                 }
@@ -1838,13 +1830,14 @@ struct PlayerScreen: View {
     /// Apple TV 时间轴上方的当前媒体信息。
     private var tvNowPlayingMetadata: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(activeItem.episodeLabel ?? "正在播放")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.72))
             Text(activeItem.libraryTitle)
                 .font(.system(size: 40, weight: .bold))
                 .lineLimit(1)
             HStack(spacing: 8) {
+                if let episode = activeItem.episodeLabel {
+                    Text(episode)
+                    Text("·")
+                }
                 if viewModel.mediaInfo.resolution != "未知" {
                     Text(viewModel.mediaInfo.resolution)
                     Text("·")

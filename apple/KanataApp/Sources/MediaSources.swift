@@ -239,7 +239,11 @@ struct MediaSourceSheet: View {
         #else
         .listStyle(.insetGrouped)
         #endif
+        #if os(tvOS)
+        .toolbar(.hidden, for: .navigationBar)
+        #else
         .navigationTitle("添加媒体源")
+        #endif
         .kanataInlineNavigationTitle()
         .navigationDestination(item: $browsingProfile) { profile in
             MediaSourceChannelView(
@@ -296,24 +300,16 @@ struct MediaSourceSheet: View {
     /// 添加媒体源使用清晰的服务卡片，常用连接与新建入口不再混排。
     private var tvSourcePicker: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 36) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("连接你的世界")
-                        .font(.system(size: 44, weight: .bold))
-                    Text("你的文件、服务器与私人媒体库，都在这里。")
-                        .font(.body).foregroundStyle(.secondary)
-                }
+            VStack(alignment: .leading, spacing: 24) {
+                Text("添加媒体源").font(.system(size: 48, weight: .semibold)).padding(.bottom, 14)
                 if !profiles.isEmpty {
-                    Text("已有连接").font(.title3.bold())
+                    Text("已有连接").font(.system(size: 30, weight: .semibold))
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 18) {
                         ForEach(profiles) { profile in
                             Button { browsingProfile = profile } label: {
-                                sourceLabel(profile.name, detail: historyDetail(profile), symbol: profile.kind.symbol)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(24)
-                                    .kanataGlassSurface(cornerRadius: 22)
+                                tvSourceTile(profile.name, detail: historyDetail(profile), symbol: profile.kind.symbol)
                             }
-                            .kanataTVFocus(cornerRadius: 24)
+                            .kanataTVFocus(cornerRadius: 18)
                             .contextMenu {
                                 Button("编辑连接", systemImage: "pencil") { editingProfile = profile }
                                 Button("删除登录记录", systemImage: "trash", role: .destructive) {
@@ -323,21 +319,21 @@ struct MediaSourceSheet: View {
                             }
                         }
                     }
+                    Text("添加新连接").font(.system(size: 30, weight: .semibold))
                 }
-                Text("添加新连接").font(.title3.bold())
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 18) {
                     NavigationLink {
                         TVMediaSourcePairingView(space: space, onSaved: reloadProfiles)
                     } label: {
                         tvSourceTile("用手机配置", detail: "扫描二维码，在手机上填写连接信息", symbol: "qrcode")
                     }
-                    .kanataTVFocus(cornerRadius: 24)
+                    .kanataTVFocus(cornerRadius: 18)
                     NavigationLink {
                         DirectMediaSourceView { finish([$0]) }
                     } label: {
                         tvSourceTile("网络直链 / HLS", detail: "HTTP、HTTPS、m3u8", symbol: "link")
                     }
-                    .kanataTVFocus(cornerRadius: 24)
+                    .kanataTVFocus(cornerRadius: 18)
                     ForEach(MediaSourceKind.allCases) { kind in
                         NavigationLink {
                             MediaSourceConnectionView(
@@ -347,12 +343,12 @@ struct MediaSourceSheet: View {
                         } label: {
                             tvSourceTile(kind.title, detail: sourceDetail(kind), symbol: kind.symbol)
                         }
-                        .kanataTVFocus(cornerRadius: 24)
+                        .kanataTVFocus(cornerRadius: 18)
                     }
                 }
                 .focusSection()
-                Text("密码与访问令牌仅保存在当前设备的钥匙串。")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(space.isPrivate ? "仅在隐私空间显示。服务器仍可能保留访问记录。" : "密码与访问令牌仅保存在当前设备的钥匙串。")
+                    .font(.system(size: 23)).foregroundStyle(.secondary)
             }
             .padding(.horizontal, 80)
             .padding(.vertical, 36)
@@ -365,18 +361,18 @@ struct MediaSourceSheet: View {
         HStack(spacing: 24) {
             Image(systemName: symbol)
                 .font(.system(size: 32, weight: .medium))
-                .foregroundStyle(KanataTheme.accent)
+                .foregroundStyle(.primary)
                 .frame(width: 64, height: 64)
             VStack(alignment: .leading, spacing: 10) {
-                Text(title).font(.title3.weight(.semibold))
-                Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                Text(title).font(.system(size: 31, weight: .semibold)).lineLimit(1)
+                Text(detail).font(.system(size: 24)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 12)
             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
         }
-        .frame(maxWidth: .infinity, minHeight: 120, alignment: .leading)
-        .padding(24)
-        .kanataGlassSurface(cornerRadius: 22)
+        .frame(maxWidth: .infinity, minHeight: 136, alignment: .leading)
+        .padding(.horizontal, 28)
+        .background(KanataTheme.surface, in: RoundedRectangle(cornerRadius: 16))
     }
     #endif
 
@@ -554,7 +550,7 @@ struct MediaSourceSheet: View {
 }
 
 /// 添加普通 HTTP(S) 视频或 HLS 直链。
-private struct DirectMediaSourceView: View {
+struct DirectMediaSourceView: View {
     let onAdd: (LibraryItem) -> Void
     @Environment(AppSettings.self) private var settings
     @State private var name = ""
@@ -592,8 +588,17 @@ private struct DirectMediaSourceView: View {
                         && !containsAccessKeyword
                 )
         }
-        .kanataFormBackground()
+        #if os(tvOS)
+        .frame(maxWidth: 1260)
+        .safeAreaInset(edge: .top, spacing: 36) {
+            Text("网络直链").font(.system(size: 48, weight: .semibold))
+        }
+        .frame(maxWidth: .infinity)
+        .toolbar(.hidden, for: .navigationBar)
+        #else
         .navigationTitle("网络直链")
+        #endif
+        .kanataFormBackground()
         .kanataInlineNavigationTitle()
         .alert("功能已解锁", isPresented: $isShowingFeatureAccessNotice) {
             Button("好") {
@@ -710,6 +715,11 @@ private struct MediaSourceConnectionView: View {
                 )
             } else {
                 connectionForm
+                    #if os(tvOS)
+                    .frame(maxWidth: 1340)
+                    .frame(maxWidth: .infinity)
+                    .background { KanataAmbientBackground() }
+                    #endif
             }
         }
         .navigationTitle(profile?.name ?? (existingProfile == nil ? "添加 \(kind.title)" : "编辑 \(kind.title)"))

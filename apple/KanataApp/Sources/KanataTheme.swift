@@ -266,7 +266,13 @@ enum KanataTheme {
             ? UIColor(red: 0.95, green: 0.96, blue: 0.98, alpha: 1)
             : UIColor(red: 0.035, green: 0.041, blue: 0.055, alpha: 1)
     })
-    static var surface: Color { currentAccentTheme.surface }
+    static var surface: Color {
+        #if os(tvOS)
+        Color.primary.opacity(0.065)
+        #else
+        currentAccentTheme.surface
+        #endif
+    }
     static let elevatedSurface = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .light
             ? UIColor(red: 1, green: 1, blue: 1, alpha: 0.96)
@@ -292,6 +298,9 @@ struct KanataAmbientBackground: View {
     @Environment(AppSettings.self) private var settings
 
     var body: some View {
+        #if os(tvOS)
+        KanataTheme.background.ignoresSafeArea().accessibilityHidden(true)
+        #else
         let theme = settings.accentTheme
         ZStack {
             LinearGradient(
@@ -317,6 +326,7 @@ struct KanataAmbientBackground: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+        #endif
     }
 }
 
@@ -334,7 +344,11 @@ private struct KanataGlassSurfaceModifier: ViewModifier {
         if isElevated {
             content.kanataFloatingSurface(cornerRadius: cornerRadius)
         } else {
+            #if os(tvOS)
+            content.background(KanataTheme.surface, in: RoundedRectangle(cornerRadius: cornerRadius))
+            #else
             content.background(settings.accentTheme.surface, in: RoundedRectangle(cornerRadius: cornerRadius))
+            #endif
         }
     }
 }
@@ -599,13 +613,13 @@ private struct KanataTVFocusButtonStyle: ButtonStyle {
                     .strokeBorder(isFocused ? Color.primary.opacity(0.92) : Color.clear, lineWidth: 3)
             }
             .background(
-                isFocused ? KanataTheme.accent.opacity(0.08) : Color.clear,
+                isFocused ? Color.primary.opacity(0.08) : Color.clear,
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .brightness(isFocused ? 0.025 : 0)
             .opacity(configuration.isPressed ? 0.78 : 1)
             .zIndex(isFocused ? 1 : 0)
-            .scaleEffect(isFocused ? 1.025 : 1)
+            .scaleEffect(isFocused && !reduceMotion ? 1.025 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isFocused)
     }
 }
@@ -787,36 +801,18 @@ struct KanataThemePreview: View {
 
     var body: some View {
         #if os(tvOS)
-        VStack(alignment: .leading, spacing: 8) {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(LinearGradient(colors: theme.palette, startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(height: 78)
-                .overlay(alignment: .trailing) {
-                    if let symbol = theme.previewSymbol {
-                        Image(systemName: symbol)
-                            .font(.system(size: 48, weight: .ultraLight))
-                            .foregroundStyle(.white.opacity(0.42))
-                            .padding(.trailing, 18)
-                    }
-                }
-                .overlay(alignment: .bottomLeading) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "play.fill")
-                        Capsule().frame(width: 68, height: 5)
-                    }
-                    .foregroundStyle(.white.opacity(0.85))
-                    .font(.caption)
-                    .padding(16)
-                }
-            HStack {
-                Text(theme.title).font(.system(size: 21, weight: .medium))
-                Spacer()
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isSelected ? theme.accent : Color.secondary.opacity(0.4))
+        HStack(spacing: 20) {
+            Circle().fill(theme.accent).frame(width: 34, height: 34)
+            Text(theme.title).font(.system(size: 26, weight: .medium))
+            Spacer()
+            if isSelected {
+                Image(systemName: "checkmark").font(.system(size: 23, weight: .bold))
             }
         }
-        .padding(12)
-        .background(settings.accentTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 22)
+        .frame(height: 74)
+        .background(isSelected ? KanataTheme.surface : .clear, in: RoundedRectangle(cornerRadius: 14))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         #else
         HStack(spacing: 8) {
             RoundedRectangle(cornerRadius: 10, style: .continuous)

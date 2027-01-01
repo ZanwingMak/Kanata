@@ -98,16 +98,6 @@ struct SettingsView: View {
             case .about: "info.circle"
             }
         }
-        var detail: String {
-            switch self {
-            case .appearance: "选择让你看得舒服的色彩与外观。"
-            case .danmaku: "管理弹幕渠道、连接与登录凭据。"
-            case .subtitles: "为影片找到合适的语言。"
-            case .privacy: "只在本机保存独立的媒体库和观看记录。"
-            case .storage: "让观看进度随设备同步，按需管理空间。"
-            case .about: "一个免费、开放的私人影院。"
-            }
-        }
     }
 
     @ViewBuilder
@@ -131,9 +121,11 @@ struct SettingsView: View {
                 if selectedCategory == .appearance {
                 Section("外观与个性化") {
                     VStack(alignment: .leading, spacing: 12) {
+                        #if !os(tvOS)
                         Text("主题氛围")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
+                        #endif
                         themeChoices
                     }
                     Picker("界面外观", selection: $settings.appearance) {
@@ -547,8 +539,12 @@ struct SettingsView: View {
         }
             .tint(settings.accentTheme.accent)
             .background { KanataAmbientBackground() }
+            #if os(tvOS)
+            .toolbar(.hidden, for: .navigationBar)
+            #else
             .navigationTitle(space.isPrivate ? "隐私空间设置" : "设置")
             .kanataInlineNavigationTitle()
+            #endif
             .toolbar {
                 if !usesParentNavigation {
                     ToolbarItem(placement: .confirmationAction) {
@@ -640,7 +636,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var themeChoices: some View {
         #if os(tvOS)
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 14) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 2), spacing: 10) {
             ForEach(KanataAccentTheme.allCases) { theme in themeButton(theme) }
         }
         .padding(8)
@@ -662,7 +658,7 @@ struct SettingsView: View {
         .onMoveCommand { direction in
             if direction == .left,
                let index = KanataAccentTheme.allCases.firstIndex(of: theme),
-               index.isMultiple(of: 3) {
+               index.isMultiple(of: 2) {
                 appearanceFocus = .category(.appearance)
             }
         }
@@ -675,32 +671,23 @@ struct SettingsView: View {
         #if os(tvOS)
         GeometryReader { geometry in
             let viewportHeight = max(0, geometry.size.height - 80)
-            HStack(alignment: .top, spacing: 56) {
-                VStack(alignment: .leading, spacing: 30) {
-                    Text("你的 Kanata")
-                        .font(.system(size: 42, weight: .bold))
-                    VStack(spacing: 12) {
-                        ForEach(SettingsCategory.allCases) { category in
-                            categoryButton(category)
-                        }
+            HStack(alignment: .top, spacing: 32) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(space.isPrivate ? "隐私空间设置" : "设置")
+                        .font(.system(size: 44, weight: .semibold))
+                        .padding(.leading, 20)
+                        .padding(.bottom, 28)
+                    ForEach(SettingsCategory.allCases) { category in
+                        categoryButton(category)
                     }
-                    Spacer()
-                    Text("KANATA / SETTINGS")
-                        .font(.caption2.weight(.medium))
-                        .tracking(3)
-                        .foregroundStyle(.tertiary)
                 }
-                .frame(width: 330, height: viewportHeight, alignment: .topLeading)
+                .padding(.top, 18)
+                .frame(width: 346, height: viewportHeight, alignment: .topLeading)
                 .focusSection()
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(selectedCategory.rawValue).font(.title2.weight(.semibold))
-                    Text(selectedCategory.detail).font(.callout).foregroundStyle(.secondary)
-                    content()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .focusSection()
-                }
-                .padding(.top, 8)
-                .frame(height: viewportHeight, alignment: .top)
+                Divider()
+                content()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .focusSection()
             }
             .padding(.horizontal, 80)
             .padding(.top, 36)
@@ -743,12 +730,13 @@ struct SettingsView: View {
                 #if os(tvOS)
                 Spacer()
                 if selectedCategory == category {
-                    Circle().fill(KanataTheme.accent).frame(width: 6, height: 6)
+                    Image(systemName: "chevron.right").font(.system(size: 18, weight: .bold))
                 }
                 #endif
             }
             #if os(tvOS)
-            .font(.system(size: 25, weight: .medium))
+            .font(.system(size: 27, weight: .medium))
+            .padding(.vertical, 18)
             #else
             .font(.subheadline.weight(selectedCategory == category ? .semibold : .regular))
             .foregroundStyle(selectedCategory == category ? KanataTheme.accent : Color.primary)

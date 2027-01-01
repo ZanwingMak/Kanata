@@ -105,6 +105,8 @@ struct LibraryView: View {
     @State private var recentScrollRequest = 0
 
     #if os(tvOS)
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isAddingDirect = false
     @FocusState private var tvFocusedControl: TVLibraryFocus?
     private let columns = [GridItem(.adaptive(minimum: 380, maximum: 520), spacing: 34)]
 
@@ -115,6 +117,8 @@ struct LibraryView: View {
         case organize
         case add
         case featured
+        case favorite
+        case lock
         case source(String)
         case collection(String)
         case item(String)
@@ -125,25 +129,9 @@ struct LibraryView: View {
 
     private var libraryHorizontalPadding: CGFloat {
         #if os(tvOS)
-        76
+        96
         #else
         18
-        #endif
-    }
-
-    private var librarySectionSpacing: CGFloat {
-        #if os(tvOS)
-        48
-        #else
-        28
-        #endif
-    }
-
-    private var libraryContentMaxWidth: CGFloat {
-        #if os(tvOS)
-        1760
-        #else
-        .infinity
         #endif
     }
 
@@ -303,6 +291,9 @@ struct LibraryView: View {
         NavigationStack {
             ZStack {
                 KanataAmbientBackground()
+                #if os(tvOS)
+                tvLibrary
+                #else
                 if items.isEmpty && mediaSources.isEmpty {
                     ContentUnavailableView {
                         Label(space.isPrivate ? "隐私空间已解锁" : "开始建立你的媒体库", systemImage: space.isPrivate ? "lock.open" : "play.rectangle.on.rectangle")
@@ -311,43 +302,22 @@ struct LibraryView: View {
                             Text("在这里添加的媒体源和播放记录只在本机解锁后显示。进入后台会自动锁定。")
                                 .lineSpacing(4)
                         } else {
-                        #if os(tvOS)
-                        Text("添加 NAS、HLS 或其他可访问的网络视频地址")
-                        #else
-                        Text("导入本地视频，或连接 NAS 和媒体服务器。")
-                        #endif
+                            Text("导入本地视频，或连接 NAS 和媒体服务器。")
                         }
                     } actions: {
-                        #if !os(tvOS)
                         Button("导入本地视频") { isImporting = true }
                             .buttonStyle(KanataPrimaryButtonStyle())
                             .disabled(isProcessingImport)
-                        #else
-                        Button("设置") { isShowingSettings = true }
-                            .buttonStyle(KanataSecondaryButtonStyle())
-                            .focused($tvFocusedControl, equals: .settings)
-                        #endif
                         Button("添加媒体源") { isAddingMediaSource = true }
                             .buttonStyle(KanataSecondaryButtonStyle())
-                            #if os(tvOS)
-                            .focused($tvFocusedControl, equals: .add)
-                            #endif
                     }
-                    #if os(tvOS)
-                    .defaultFocus($tvFocusedControl, .add)
-                    #endif
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: librarySectionSpacing) {
+                            LazyVStack(alignment: .leading, spacing: 28) {
                                 if isLibraryRefined {
                                     libraryRefinementBar
                                 }
-                                #if os(tvOS)
-                                if !isLibraryRefined, let item = featuredItem {
-                                    tvFeaturedCard(item)
-                                }
-                                #endif
                                 if !isLibraryRefined && !mediaSources.isEmpty {
                                     sourceChannels
                                 }
@@ -386,7 +356,7 @@ struct LibraryView: View {
                                     )
                                 }
                             }
-                            .frame(maxWidth: libraryContentMaxWidth, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.horizontal, libraryHorizontalPadding)
                             .padding(.bottom, 60)
@@ -403,15 +373,11 @@ struct LibraryView: View {
                         }
                     }
                 }
+                #endif
             }
             #if os(tvOS)
-            .safeAreaInset(edge: .top, spacing: 20) {
-                tvLibraryHeader
-                    .padding(.horizontal, libraryHorizontalPadding)
-                    .padding(.top, 12)
-                    .padding(.bottom, 8)
-            }
             .navigationTitle("")
+            .toolbar(.hidden, for: .navigationBar)
             #else
             .navigationTitle(space.isPrivate ? "隐私空间" : "媒体库")
             #endif
@@ -568,6 +534,12 @@ struct LibraryView: View {
             .navigationDestination(isPresented: $isShowingSettings) {
                 SettingsView(space: space, usesParentNavigation: true, onRestoreDemo: restoreDemoMedia)
             }
+            .navigationDestination(isPresented: $isAddingDirect) {
+                DirectMediaSourceView { item in
+                    addMediaItems([item])
+                    isAddingDirect = false
+                }
+            }
             .navigationDestination(isPresented: $isAddingMediaSource) {
                 MediaSourceSheet(
                     space: space,
@@ -694,218 +666,277 @@ struct LibraryView: View {
         }
     }
 
-    /// 构建 Apple TV 首页标题和带文字的主要操作，避免用户猜测小图标含义。
-    private var tvLibraryHeader: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 14) {
-                Image(systemName: "play.rectangle.on.rectangle.fill")
-                    .font(.system(size: 27, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 58, height: 58)
-                    .background(
-                        LinearGradient(
-                            colors: [KanataTheme.accent, KanataTheme.ambientCompanion],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        in: RoundedRectangle(cornerRadius: 17, style: .continuous)
-                    )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Kanata")
-                        .font(.system(size: 33, weight: .bold, design: .rounded))
-                    Text(space.isPrivate ? "隐私空间" : "你的私人影院")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.secondary)
+    /// 电视首页让片名和播放操作直接落在画面上，内容栏沿同一条左边线排列。
+    private var tvLibrary: some View {
+        let feature = isLibraryRefined ? nil : featuredItem
+        let hasArtwork = feature.map { $0.remoteURLString == nil || $0.artworkURLString != nil } ?? false
+        return ScrollViewReader { scroll in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        tvLibraryHeader
+                        if let feature {
+                            tvFeaturedCard(feature, hasArtwork: hasArtwork)
+                        } else if !isLibraryRefined && items.isEmpty && mediaSources.isEmpty {
+                            tvEmptyLibrary
+                        }
+                    }
+                    .padding(.horizontal, libraryHorizontalPadding)
+                    .padding(.top, 56)
+                    .padding(.bottom, 40)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        if let feature, hasArtwork { tvBackdrop(feature) }
+                    }
+                    .id("library-top")
+                    .environment(\.colorScheme, hasArtwork ? .dark : colorScheme)
+
+                    LazyVStack(alignment: .leading, spacing: 44) {
+                        if isLibraryRefined {
+                            libraryRefinementBar
+                        } else {
+                            if !mediaSources.isEmpty { sourceChannels }
+                            if items.count > 1 {
+                                if !continueWatchingItems.isEmpty { continueWatchingSection }
+                                if !recentlyAddedEntries.isEmpty { recentlyAddedSection.id("recently-added") }
+                                if !favoriteItems.isEmpty { favoritesSection }
+                            }
+                            if !mediaCollections.isEmpty { collectionSection }
+                            if mediaSources.isEmpty && items.count <= 1 { tvSourceShortcuts }
+                        }
+                        if !filteredItems.isEmpty && showsSeparateVideoGrid {
+                            VStack(alignment: .leading, spacing: 22) {
+                                Text(isLibraryRefined ? "搜索与筛选结果" : "所有影片")
+                                    .font(.system(size: 32, weight: .semibold))
+                                LazyVGrid(columns: columns, alignment: .leading, spacing: 30) {
+                                    ForEach(filteredItems) { item in mediaCard(item) }
+                                }
+                            }
+                        } else if isLibraryRefined && filteredItems.isEmpty {
+                            Text("没有找到视频，请调整关键词或筛选条件。")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, libraryHorizontalPadding)
+                    .padding(.bottom, 82)
                 }
             }
-            Spacer(minLength: 24)
+            .scrollIndicators(.hidden)
+            .ignoresSafeArea()
+            .defaultFocus($tvFocusedControl, feature == nil ? .add : .featured)
+            .onChange(of: tvFocusedControl) { _, focus in
+                switch focus {
+                case .featured, .favorite, .search, .organize, .settings, .add, .lock:
+                    scroll.scrollTo("library-top", anchor: .top)
+                default: break
+                }
+            }
+            .onChange(of: recentScrollRequest) { _, _ in
+                scroll.scrollTo(items.count > 1 ? "recently-added" : "library-top", anchor: .top)
+            }
+        }
+    }
+
+    /// 顶栏保留高频操作，空库时隐藏尚不能使用的搜索和排序。
+    private var tvLibraryHeader: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 12) {
+                Image(systemName: "play.fill").font(.system(size: 28))
+                Text("Kanata").font(.system(size: 39, weight: .bold)).tracking(-1.2)
+            }
+            .accessibilityElement(children: .combine)
+            Spacer()
             if space.isPrivate {
                 Button("锁定退出", systemImage: "lock.fill") { privacy.lock() }
-                    .buttonStyle(TVLibraryHeaderButtonStyle())
+                    .focused($tvFocusedControl, equals: .lock)
             }
-            Button { isShowingSettings = true } label: {
-                Label("设置", systemImage: "gearshape")
+            if !items.isEmpty {
+                Button("搜索", systemImage: "magnifyingglass") { isSearching = true }
+                    .focused($tvFocusedControl, equals: .search)
+                tvLibrarySortMenu
             }
-            .buttonStyle(TVLibraryHeaderButtonStyle())
-            .focused($tvFocusedControl, equals: .settings)
-            .onMoveCommand(perform: moveFromTVHeader)
-            Button { isSearching = true } label: {
-                HStack(spacing: 14) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 24, weight: .semibold))
-                    Text(searchText.isEmpty ? "搜索影片、剧集" : searchText)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if !searchText.isEmpty {
-                        Image(systemName: "slider.horizontal.3")
-                    }
-                }
-                .frame(width: 330, alignment: .leading)
-            }
-            .buttonStyle(TVLibrarySearchButtonStyle())
-            .focused($tvFocusedControl, equals: .search)
-            .onMoveCommand(perform: moveFromTVHeader)
-            .disabled(items.isEmpty && mediaSources.isEmpty)
-            Menu {
-                Section("筛选") {
-                    ForEach(LibraryFilterMode.allCases) { mode in
-                        Button { filterMode = mode } label: {
-                            if filterMode == mode { Label(mode.title, systemImage: "checkmark") }
-                            else { Text(mode.title) }
-                        }
-                    }
-                }
-                Section("排序") {
-                    ForEach(LibrarySortMode.allCases) { mode in
-                        Button { sortMode = mode } label: {
-                            if sortMode == mode { Label(mode.title, systemImage: "checkmark") }
-                            else { Text(mode.title) }
-                        }
-                    }
-                }
-                if isLibraryRefined {
-                    Button("恢复全部", action: clearLibraryRefinement)
-                }
-            } label: {
-                Label("整理", systemImage: "arrow.up.arrow.down")
-            }
-            .buttonStyle(TVLibraryHeaderButtonStyle())
-            .focused($tvFocusedControl, equals: .organize)
-            .onMoveCommand(perform: moveFromTVHeader)
-            .disabled(items.isEmpty && mediaSources.isEmpty)
-            Menu {
-                Button {
-                    isAddingMediaSource = true
-                } label: {
-                    Label("添加媒体源", systemImage: "network")
-                }
-            } label: {
-                Label("添加", systemImage: "plus")
-            }
-            .buttonStyle(TVLibraryHeaderButtonStyle())
-            .focused($tvFocusedControl, equals: .add)
-            .onMoveCommand(perform: moveFromTVHeader)
+            Button("添加", systemImage: "plus") { isAddingMediaSource = true }
+                .focused($tvFocusedControl, equals: .add)
+            Button("设置", systemImage: "gearshape") { isShowingSettings = true }
+                .focused($tvFocusedControl, equals: .settings)
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 13)
-        .kanataFloatingSurface(cornerRadius: 30)
-        .overlay(alignment: .top) {
-            LinearGradient(
-                colors: [.clear, .white.opacity(0.44), KanataTheme.accent.opacity(0.24), .clear],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(height: 1)
-            .padding(.horizontal, 38)
-            .padding(.top, 2)
-            .allowsHitTesting(false)
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: 30, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.34), .white.opacity(0.10), KanataTheme.accent.opacity(0.16)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1
-                )
-                .allowsHitTesting(false)
-        }
-        .shadow(color: KanataTheme.accent.opacity(0.10), radius: 24, y: 10)
+        .buttonStyle(TVLibraryButtonStyle())
         .focusSection()
+        .onMoveCommand { direction in
+            guard direction == .down, !isLibraryRefined else { return }
+            if !items.isEmpty { tvFocusedControl = .featured }
+            else if let source = mediaSources.first { tvFocusedControl = .source(source.id) }
+        }
     }
 
-    /// 优先呈现未看完的影片，其次展示最近加入的内容。
+    /// 排序和筛选共用菜单，已选条件用勾号确认。
+    private var tvLibrarySortMenu: some View {
+        Menu {
+            Picker("筛选", selection: $filterMode) {
+                ForEach(LibraryFilterMode.allCases) { mode in Text(mode.title).tag(mode) }
+            }
+            Picker("排序", selection: $sortMode) {
+                ForEach(LibrarySortMode.allCases) { mode in Text(mode.title).tag(mode) }
+            }
+            if isLibraryRefined { Button("恢复全部", action: clearLibraryRefinement) }
+        } label: {
+            Label("整理", systemImage: isLibraryRefined ? "line.3.horizontal.decrease.circle.fill" : "arrow.up.arrow.down")
+        }
+        .focused($tvFocusedControl, equals: .organize)
+    }
+
+    /// 优先续播用户视频，演示片只在没有其他条目时占据首屏。
     private var featuredItem: LibraryItem? {
-        continueWatchingItems.first ?? items.sorted {
-            ($0.addedAt ?? .distantPast) > ($1.addedAt ?? .distantPast)
-        }.first
+        let userItems = items.filter { $0.remoteURLString != nil || !DemoMediaStore.contains($0) }
+        return continueWatchingItems.first { $0.remoteURLString != nil || !DemoMediaStore.contains($0) }
+            ?? userItems.max { ($0.addedAt ?? .distantPast) < ($1.addedAt ?? .distantPast) }
+            ?? items.first
     }
 
-    /// 首页主视觉使用真实封面与明确续播动作，避免巨大占位图和重复说明。
-    private func tvFeaturedCard(_ item: LibraryItem) -> some View {
+    /// 横幅独立裁剪，深色遮罩保护左侧标题和右上角工具的对比度。
+    private func tvBackdrop(_ item: LibraryItem) -> some View {
+        GeometryReader { bounds in
+            Group {
+                if DemoMediaStore.contains(item) {
+                    Image("MountainSea").resizable().scaledToFill()
+                } else {
+                    MediaArtworkView(item: item, isBackdrop: true)
+                        .id(item.id)
+                }
+            }
+            .frame(width: bounds.size.width, height: bounds.size.height)
+            .clipped()
+            .overlay {
+                LinearGradient(colors: [.black.opacity(0.55), .clear, .clear],
+                               startPoint: .leading, endPoint: .trailing)
+            }
+            .overlay {
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(0.58), location: 0),
+                    .init(color: .clear, location: 0.35),
+                    .init(color: .clear, location: colorScheme == .dark ? 0.69 : 0.83),
+                    .init(color: colorScheme == .dark ? KanataTheme.background : Color(red: 0.95, green: 0.96, blue: 0.98), location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+    }
+
+    /// 首屏的操作保留长按移除功能，续播时附带准确的剩余时间。
+    private func tvFeaturedCard(_ item: LibraryItem, hasArtwork: Bool) -> some View {
+        let demo = DemoMediaStore.contains(item)
         let progress = item.mediaKey.flatMap { progressSnapshots[$0] }
-        return HStack(spacing: 44) {
-            VStack(alignment: .leading, spacing: 20) {
-                Text(progress == nil ? "从这里开始" : "继续你的故事")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(KanataTheme.accent)
-                Text(item.libraryTitle)
-                    .font(.system(size: 48, weight: .bold))
-                    .lineLimit(2)
-                Text([item.episodeLabel, item.sourceName].compactMap { $0 }.joined(separator: " · "))
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Button { play(item) } label: {
-                    Label(progress == nil ? "开始播放" : "继续播放", systemImage: "play.fill")
-                        .padding(.horizontal, 12)
+        let source = item.sourceName ?? (item.remoteURLString == nil ? "本地视频" : "网络视频")
+        let favorite = favoriteIDs.contains(item.id)
+        return VStack(alignment: .leading, spacing: 0) {
+            Spacer(minLength: 36)
+            Text(demo ? "山海之间" : item.libraryTitle)
+                .font(demo ? .custom("SongtiSC-Bold", size: 96) : .system(size: 74, weight: .bold))
+                .tracking(demo ? 10 : 0)
+                .lineLimit(2)
+                .minimumScaleFactor(0.68)
+                .shadow(color: .black.opacity(hasArtwork ? 0.25 : 0), radius: 8)
+            Text(demo ? "演示短片   ·   36 秒   ·   中英字幕" : [item.episodeLabel, source].compactMap { $0 }.joined(separator: "   ·   "))
+                .font(.system(size: 27, weight: .medium))
+                .foregroundStyle(Color.primary.opacity(0.82))
+                .lineLimit(1)
+                .padding(.top, 16)
+            if let progress {
+                HStack(spacing: 18) {
+                    ProgressView(value: progress.fraction).tint(.primary).frame(width: 260)
+                    Text("剩余 " + Duration.seconds(progress.duration - progress.position).formatted(.time(pattern: .minuteSecond)))
+                        .font(.system(size: 22).monospacedDigit())
                 }
-                .buttonStyle(KanataTVActionButtonStyle())
-                .background(KanataTheme.elevatedSurface, in: Capsule())
-                .focused($tvFocusedControl, equals: .featured)
-                .padding(.top, 8)
+                .padding(.top, 20)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            MediaArtworkFrame(item: item)
-                .frame(width: 660)
-                .clipShape(RoundedRectangle(cornerRadius: 28))
-                .overlay(alignment: .bottom) {
-                    if let progress {
-                        ProgressView(value: progress.fraction)
-                            .tint(.white)
-                            .padding(24)
+            HStack(spacing: 18) {
+                Button(progress == nil ? "播放" : "继续播放", systemImage: "play.fill") { play(item) }
+                    .focused($tvFocusedControl, equals: .featured)
+                    .contextMenu {
+                        Button(demo ? "删除演示视频" : "从媒体库移除", systemImage: "trash", role: .destructive) {
+                            removeItem(item)
+                        }
                     }
+                Button(favorite ? "已收藏" : "收藏", systemImage: favorite ? "star.fill" : "star") {
+                    toggleFavorite(item)
                 }
+                .focused($tvFocusedControl, equals: .favorite)
+            }
+            .buttonStyle(TVLibraryButtonStyle(prominent: true))
+            .padding(.top, 36)
+            .padding(.bottom, hasArtwork ? 74 : 24)
+            .focusSection()
         }
-        .padding(36)
-        .background(KanataTheme.surface, in: RoundedRectangle(cornerRadius: 32))
-        .focusSection()
+        .frame(maxWidth: 1040, alignment: .leading)
+        .frame(minHeight: hasArtwork ? 558 : 360)
     }
 
-    /// 让顶部任一操作按钮按向下时进入首个可操作媒体内容。
-    /// - Parameter direction: Siri Remote 当前移动方向。
-    private func moveFromTVHeader(_ direction: MoveCommandDirection) {
-        switch direction {
-        case .left, .right:
-            // 水平方向由系统移动一次；这里再次修改焦点会跳过中间按钮。
-            break
-        case .down:
-            if featuredItem != nil, searchText.isEmpty {
-                tvFocusedControl = .featured
-                return
-            }
-            if let source = mediaSources.first {
-                tvFocusedControl = .source(source.id)
-                return
-            }
-            if let entry = recentlyAddedEntries.first {
-                switch entry {
-                case .item(let item): tvFocusedControl = .item(item.id)
-                case .collection(let collection, _): tvFocusedControl = .collection(collection.id)
-                }
-                return
-            }
-            if let item = continueWatchingItems.first ?? favoriteItems.first ?? filteredItems.first {
-                tvFocusedControl = .item(item.id)
-            } else if let collection = mediaCollections.first {
-                tvFocusedControl = .collection(collection.id)
-            }
-        case .up:
-            break
-        @unknown default:
-            break
+    /// 空库直接引导添加，私密模式不显示普通媒体库的任何图片。
+    private var tvEmptyLibrary: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Text(space.isPrivate ? "隐私空间" : "媒体库")
+                .font(.system(size: 72, weight: .bold))
+            Text(space.isPrivate ? "这里的媒体源和播放记录仅在本机解锁后可见。" : "连接媒体服务器，或添加一条视频地址。")
+                .font(.system(size: 30)).foregroundStyle(.secondary)
         }
+        .frame(height: 360)
+    }
+
+    /// 初次连接时提供三条直接路径，已有服务器时用真实的频道列表替代。
+    private var tvSourceShortcuts: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            Text("添加媒体源").font(.system(size: 32, weight: .semibold))
+            HStack(spacing: 28) {
+                NavigationLink {
+                    TVMediaSourcePairingView(space: space, onSaved: reloadMediaSources)
+                } label: {
+                    tvSourceAction("用手机配置", detail: "扫描二维码填写连接信息", symbol: "qrcode")
+                }
+                Button { isAddingMediaSource = true } label: {
+                    tvSourceAction("连接服务器", detail: "WebDAV、Jellyfin、Plex 等", symbol: "server.rack")
+                }
+                Button { isAddingDirect = true } label: {
+                    tvSourceAction("网络直链", detail: "HTTP、HTTPS 或 HLS", symbol: "link")
+                }
+            }
+            .kanataTVFocus(cornerRadius: 18)
+            .focusSection()
+        }
+    }
+
+    /// 快捷入口统一图标基线，固定两行文字的阅读顺序。
+    private func tvSourceAction(_ title: String, detail: String, symbol: String) -> some View {
+        HStack(spacing: 24) {
+            Image(systemName: symbol).font(.system(size: 38, weight: .medium)).frame(width: 54)
+            VStack(alignment: .leading, spacing: 9) {
+                Text(title).font(.system(size: 29, weight: .semibold))
+                Text(detail).font(.system(size: 23)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.system(size: 21)).foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity, minHeight: 134, alignment: .leading)
+        .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16))
     }
     #endif
+
+    /// 电视上的栏目标题与首屏入口使用同一字号。
+    private var libraryHeadingFont: Font {
+        #if os(tvOS)
+        .system(size: 32, weight: .semibold)
+        #else
+        .title2.weight(.semibold)
+        #endif
+    }
 
     /// 首页“继续观看”横向列表，按最后播放时间排序。
     private var continueWatchingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("继续观看")
-                    .font(.title2.weight(.semibold))
+                    .font(libraryHeadingFont)
                 Spacer()
                 Text(space.saveHistory ? "自动保存播放位置" : "已暂停记录播放位置")
                     .font(.caption)
@@ -931,7 +962,7 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("最近添加")
-                    .font(.title2.weight(.semibold))
+                    .font(libraryHeadingFont)
                 Spacer()
                 Text("最新 \(recentlyAddedEntries.count) 项")
                     .font(.caption)
@@ -961,7 +992,7 @@ struct LibraryView: View {
     private var favoritesSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("我的收藏")
-                .font(.title2.weight(.semibold))
+                .font(libraryHeadingFont)
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(favoriteItems) { item in
@@ -982,7 +1013,7 @@ struct LibraryView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("剧集与合集")
-                    .font(.title2.weight(.semibold))
+                    .font(libraryHeadingFont)
                 Spacer()
                 Text("\(mediaCollections.count) 个合集")
                     .font(.caption)
@@ -1288,6 +1319,15 @@ struct LibraryView: View {
                         }
                     }
                 VStack(alignment: .leading, spacing: 4) {
+                    #if os(tvOS)
+                    Text(item.libraryTitle)
+                        .font(.system(size: 27, weight: .semibold))
+                        .lineLimit(2)
+                    Text(item.episodeLabel ?? item.sourceName ?? (item.remoteURLString == nil ? "本地视频" : "网络视频"))
+                        .font(.system(size: 23))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    #else
                     Text(showsHistoryContext ? item.libraryTitle : (item.collectionID == nil ? item.displayName : item.libraryTitle))
                         .font(.headline)
                         .foregroundStyle(.primary)
@@ -1297,6 +1337,7 @@ struct LibraryView: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                    #endif
                 }
             }
             .contentShape(Rectangle())
@@ -1727,55 +1768,25 @@ private extension View {
 }
 
 #if os(tvOS)
-/// 首页顶栏操作与玻璃容器共用轻量焦点高光。
-private struct TVLibraryHeaderButtonStyle: ButtonStyle {
-    @Environment(\.isFocused) private var isFocused
+/// 首页只有当前焦点使用实色填充，未聚焦的播放操作仍保留足够的背景对比。
+private struct TVLibraryButtonStyle: ButtonStyle {
+    var prominent = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isFocused) private var focused
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    /// 在玻璃底色上绘制稳定的遥控器焦点，不使用纯白填充。
+    /// 操作按钮和顶栏共用文字排版，按下时只减弱透明度。
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 24, weight: .semibold))
-            .foregroundStyle(Color.primary.opacity(isFocused ? 1 : 0.86))
-            .padding(.horizontal, 18)
-            .frame(minHeight: 60)
-            .background(KanataTheme.accent.opacity(isFocused ? 0.24 : 0.05), in: RoundedRectangle(cornerRadius: 18))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18)
-                    .strokeBorder(.white.opacity(isFocused ? 0.70 : 0.10), lineWidth: isFocused ? 2 : 1)
-            }
+            .font(.system(size: prominent ? 30 : 26, weight: .semibold))
+            .foregroundStyle(focused ? (scheme == .dark ? Color.black : Color.white) : Color.primary)
+            .padding(.horizontal, prominent ? 36 : 22)
+            .frame(minWidth: prominent ? 180 : 0, minHeight: prominent ? 78 : 64)
+            .background(focused ? Color.primary : Color.primary.opacity(prominent ? 0.17 : 0), in: Capsule())
             .focusEffectDisabled()
-            .scaleEffect(isFocused && !reduceMotion ? 1.04 : 1)
             .opacity(configuration.isPressed ? 0.72 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isFocused)
-    }
-}
-
-/// Apple TV 首页搜索框区分输入入口与其它工具按钮，聚焦时保持高对比度。
-private struct TVLibrarySearchButtonStyle: ButtonStyle {
-    @Environment(\.isFocused) private var isFocused
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    /// 绘制尺寸稳定的搜索入口，避免焦点材质覆盖文字。
-    /// - Parameter configuration: 按钮当前状态。
-    /// - Returns: 横向搜索框样式。
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 24, weight: .medium))
-            .foregroundStyle(Color.primary.opacity(isFocused ? 1 : 0.84))
-            .padding(.horizontal, 22)
-            .frame(height: 60)
-            .kanataFloatingSurface(cornerRadius: 18)
-            .background(KanataTheme.accent.opacity(isFocused ? 0.20 : 0.04), in: RoundedRectangle(cornerRadius: 18))
-            .overlay {
-                RoundedRectangle(cornerRadius: 18)
-                    .strokeBorder(.white.opacity(isFocused ? 0.76 : 0.18), lineWidth: isFocused ? 2 : 1)
-            }
-            .focusEffectDisabled()
-            .scaleEffect(isFocused && !reduceMotion ? 1.035 : 1)
-            .shadow(color: KanataTheme.accent.opacity(isFocused ? 0.24 : 0), radius: 12)
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: isFocused)
+            .scaleEffect(focused && !reduceMotion ? 1.04 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: focused)
     }
 }
 
@@ -1799,36 +1810,16 @@ private struct TVLibrarySearchSheet: View {
         ZStack {
             KanataAmbientBackground()
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 28) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 36, weight: .medium))
-                        .foregroundStyle(KanataTheme.accent)
-                        .frame(width: 88, height: 88)
-                        .background(KanataTheme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 24))
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("搜索媒体库")
-                            .font(.system(size: 52, weight: .bold))
-                        Text("查找影片、剧集和文件")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 20)
-                    Button { dismiss() } label: {
-                        Label("关闭", systemImage: "xmark")
-                    }
-                    .buttonStyle(KanataTVActionButtonStyle())
-                    .focused($focusedControl, equals: .close)
+                HStack {
+                    Text("搜索媒体库").font(.system(size: 46, weight: .semibold))
+                    Spacer()
+                    Button("关闭") { dismiss() }
+                        .buttonStyle(TVLibraryButtonStyle())
+                        .focused($focusedControl, equals: .close)
                 }
-                .padding(.bottom, 72)
+                .padding(.bottom, 38)
 
-                Text("关键词")
-                    .font(.headline)
-                    .foregroundStyle(KanataTheme.accent)
-                    .padding(.bottom, 16)
                 HStack(spacing: 22) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 30, weight: .medium))
-                        .foregroundStyle(.secondary)
                     TextField("输入片名、文件名或集数", text: $searchText)
                         .font(.system(size: 32))
                         .focused($focusedControl, equals: .field)
@@ -1842,42 +1833,20 @@ private struct TVLibrarySearchSheet: View {
                         .focused($focusedControl, equals: .clear)
                     }
                 }
-                .padding(.horizontal, 30)
-                .frame(height: 112)
-                .background(KanataTheme.elevatedSurface, in: RoundedRectangle(cornerRadius: 24))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 24)
-                        .strokeBorder(.white.opacity(0.12), lineWidth: 1)
-                }
-                .padding(.bottom, 24)
-
-                Text(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                     ? "在 \(itemCount) 个媒体项目中搜索"
-                     : "找到 \(resultCount) 个匹配项目")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-
-                Spacer(minLength: 80)
+                .padding(.bottom, 34)
 
                 HStack {
-                    Text("输入完成后，在媒体库中浏览搜索结果")
-                        .font(.callout)
+                    Text(searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                         ? "共 \(itemCount) 项" : "找到 \(resultCount) 项")
+                        .font(.system(size: 27))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button { finishSearch() } label: {
-                        Label("查看结果", systemImage: "arrow.right")
-                    }
-                    .buttonStyle(KanataPrimaryButtonStyle())
-                    .frame(width: 260)
-                    .focused($focusedControl, equals: .done)
+                    Button("查看结果", systemImage: "arrow.right") { finishSearch() }
+                        .buttonStyle(TVLibraryButtonStyle(prominent: true))
+                        .focused($focusedControl, equals: .done)
                 }
-                .padding(.top, 32)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(.white.opacity(0.12)).frame(height: 1)
-                }
-                .focusSection()
             }
-            .frame(maxWidth: 1280, maxHeight: 700)
+            .frame(maxWidth: 1140)
             .padding(.horizontal, 96)
         }
         .onAppear { focusSearchField() }
@@ -1953,6 +1922,7 @@ private final class MediaArtworkCache {
 private struct MediaArtworkView: View {
     @Environment(MediaSpace.self) private var space
     let item: LibraryItem
+    var isBackdrop = false
     @State private var thumbnail: UIImage?
 
     var body: some View {
@@ -1966,7 +1936,12 @@ private struct MediaArtworkView: View {
                 Image(uiImage: thumbnail)
                     .resizable()
                     .scaledToFill()
-            } else {
+            } else if !isBackdrop {
+                #if os(tvOS)
+                Image(systemName: "play.rectangle")
+                    .font(.system(size: 56, weight: .light))
+                    .foregroundStyle(.white.opacity(0.65))
+                #else
                 VStack(spacing: 10) {
                     Image(systemName: item.remoteURLString == nil ? "play.rectangle.fill" : "play.square.stack")
                         .font(.system(size: 36, weight: .light))
@@ -1977,14 +1952,18 @@ private struct MediaArtworkView: View {
                         .padding(.horizontal, 14)
                 }
                 .foregroundStyle(.white.opacity(0.88))
+                #endif
             }
         }
         .clipped()
         .task(id: item.id) { await loadThumbnail() }
     }
 
-    /// 按片名稳定选择占位封面的色相，使不同网络视频容易区分。
+    /// 电视用中性底色衬托标题，移动端按片名区分占位封面。
     private var placeholderColors: [Color] {
+        #if os(tvOS)
+        return [Color(white: 0.09), Color(red: 0.17, green: 0.22, blue: 0.26)]
+        #else
         let palette: [[Color]] = [
             [Color(red: 0.09, green: 0.34, blue: 0.44), Color(red: 0.13, green: 0.16, blue: 0.34)],
             [Color(red: 0.35, green: 0.19, blue: 0.31), Color(red: 0.10, green: 0.15, blue: 0.29)],
@@ -1992,11 +1971,13 @@ private struct MediaArtworkView: View {
         ]
         let index = item.libraryTitle.unicodeScalars.reduce(0) { ($0 + Int($1.value)) % palette.count }
         return palette[index]
+        #endif
     }
 
     /// 下载带认证头的服务器海报，或从本地视频第一秒生成缩略图。
     private func loadThumbnail() async {
-        let cacheKey = "\(item.id)|\(item.artworkURLString ?? "local")"
+        let size = isBackdrop ? CGSize(width: 1920, height: 1080) : CGSize(width: 640, height: 360)
+        let cacheKey = "\(item.id)|\(item.artworkURLString ?? "local")|\(size.width)"
         if !space.isPrivate, let cached = MediaArtworkCache.shared.image(for: cacheKey) {
             thumbnail = cached
             return
@@ -2009,7 +1990,7 @@ private struct MediaArtworkView: View {
                let http = response as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                let source = UIImage(data: data),
-               let image = await source.byPreparingThumbnail(ofSize: CGSize(width: 640, height: 360)) {
+               let image = await source.byPreparingThumbnail(ofSize: size) {
                 if !space.isPrivate { MediaArtworkCache.shared.insert(image, for: cacheKey) }
                 thumbnail = image
             }
@@ -2021,7 +2002,7 @@ private struct MediaArtworkView: View {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 640, height: 360)
+        generator.maximumSize = size
         if let (image, _) = try? await generator.image(at: CMTime(seconds: 1, preferredTimescale: 600)) {
             let prepared = UIImage(cgImage: image)
             if !space.isPrivate { MediaArtworkCache.shared.insert(prepared, for: cacheKey) }

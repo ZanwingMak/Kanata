@@ -51,6 +51,7 @@
 		94A4EB0FDAEC4E23571FDBA1 /* KSPlayer in Frameworks */ = {isa = PBXBuildFile; productRef = 92BB5C2AEA621F97CC0C5442 /* KSPlayer */; };
 		96397F1B522961A2B929DFD9 /* MediaSpace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 726655C9EA18AD08DA75F5D5 /* MediaSpace.swift */; };
 		98FF09C96A14EF8F76A085F3 /* MediaSources.swift in Sources */ = {isa = PBXBuildFile; fileRef = 766BAD1CEAB78E524FD68966 /* MediaSources.swift */; };
+		9EEBD01BD421DB2B34ACFEF8 /* TVArtwork.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 75640D87382534C0873EF218 /* TVArtwork.xcassets */; };
 		9F4DDDA0BF75D781CBE70B52 /* PlayerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20B5DDBFFBFC71CD4E8BFF5 /* PlayerViews.swift */; };
 		A0DC7C89B456A362447704FB /* PlayerScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D71423032201822DE1CEC33 /* PlayerScreen.swift */; };
 		A2921EDA8D748A92BB833854 /* PrivacySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F46AEC00B1E30BC3648192BA /* PrivacySettings.swift */; };
@@ -109,6 +110,7 @@
 		626B84D50482A74A58387E4A /* CollectionLayoutStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionLayoutStore.swift; sourceTree = "<group>"; };
 		726655C9EA18AD08DA75F5D5 /* MediaSpace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSpace.swift; sourceTree = "<group>"; };
 		753A3BED5D57799871C91B42 /* SponsorshipStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SponsorshipStore.swift; sourceTree = "<group>"; };
+		75640D87382534C0873EF218 /* TVArtwork.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = TVArtwork.xcassets; sourceTree = "<group>"; };
 		766BAD1CEAB78E524FD68966 /* MediaSources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSources.swift; sourceTree = "<group>"; };
 		79CFC3DD18A4AF488CA99D5F /* DanmakuFontRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DanmakuFontRegistry.swift; sourceTree = "<group>"; };
 		7A3EDFC8B1EC2065859A4182 /* Kanata.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Kanata.entitlements; sourceTree = "<group>"; };
@@ -225,12 +227,21 @@
 			path = Resources;
 			sourceTree = "<group>";
 		};
+		B17F9F45DFF1EB1D5C70C15A /* TVResources */ = {
+			isa = PBXGroup;
+			children = (
+				75640D87382534C0873EF218 /* TVArtwork.xcassets */,
+			);
+			path = TVResources;
+			sourceTree = "<group>";
+		};
 		B5B9437E1314CC20975540CD = {
 			isa = PBXGroup;
 			children = (
 				1B71FE72CAA2728400A2797A /* Packages */,
 				8ADC99DD1F9B4898611810FD /* Resources */,
 				53810A8AACCFBB05FD1031EE /* Sources */,
+				B17F9F45DFF1EB1D5C70C15A /* TVResources */,
 				874C40E0B64734BE8679F2A8 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -331,6 +342,7 @@
 			files = (
 				78DF13F860AEC8C9703AEEFA /* Assets.xcassets in Resources */,
 				864ED9ADD39150E2874EE184 /* PrivacyInfo.xcprivacy in Resources */,
+				9EEBD01BD421DB2B34ACFEF8 /* TVArtwork.xcassets in Resources */,
 				C5F5DB1438A2733026276498 /* kanata-demo.en.srt in Resources */,
 				1E903D38796EB42B72995668 /* kanata-demo.mp4 in Resources */,
 				01A2935CA400712F71207F6E /* kanata-demo.xml in Resources */,
@@ -438,7 +450,7 @@
 				CODE_SIGN_ENTITLEMENTS = Sources/Kanata.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Distribution";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 71;
+				CURRENT_PROJECT_VERSION = 72;
 				DEVELOPMENT_TEAM = 2Q2LMV7BR6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Sources/Info-tvOS.plist";
@@ -528,7 +540,7 @@
 				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
 				CODE_SIGN_ENTITLEMENTS = Sources/Kanata.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 71;
+				CURRENT_PROJECT_VERSION = 72;
 				DEVELOPMENT_TEAM = 2Q2LMV7BR6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Sources/Info-tvOS.plist";
