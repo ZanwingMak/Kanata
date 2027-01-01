@@ -368,6 +368,109 @@ private struct TVRemoteCommandCaptureView: UIViewRepresentable {
     }
 }
 
+/// 只在播放器允许快进时识别遥控器长按，短按仍交给原来的焦点和按钮。
+private struct TVSeekHold: UIViewRepresentable {
+    let direction: (UIPress.PressType) -> Double?
+    let onStart: (Double) -> Void
+    let onFinish: (Bool) -> Void
+    let onCancel: () -> Void
+
+    /// 建立不参与焦点导航的监听视图。
+    func makeUIView(context: Context) -> Receiver {
+        Receiver()
+    }
+
+    /// 更新当前播放器允许的按键及回调。
+    func updateUIView(_ view: Receiver, context: Context) {
+        view.callbacks = self
+    }
+
+    /// 离开播放页时解绑，避免拦截其他页面的按键。
+    static func dismantleUIView(_ view: Receiver, coordinator: Void) {
+        view.callbacks = nil
+        view.detach()
+    }
+
+    /// 遥控器事件发往焦点所在的视图，因此在它们所属的窗口上识别长按。
+    final class Receiver: UIView, UIGestureRecognizerDelegate {
+        var callbacks: TVSeekHold?
+        private var direction = 0.0
+        private lazy var hold = UILongPressGestureRecognizer(target: self, action: #selector(handleHold))
+        private lazy var cancel = UITapGestureRecognizer(target: self, action: #selector(cancelHold))
+
+        /// 分开识别长按与返回取消，不影响触控板滑动。
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detach()
+            guard let window else { return }
+            hold.minimumPressDuration = 0.38
+            hold.allowedTouchTypes = []
+            hold.allowedPressTypes = [UIPress.PressType.leftArrow, .rightArrow, .select].map { NSNumber(value: $0.rawValue) }
+            hold.delegate = self
+            window.addGestureRecognizer(hold)
+            cancel.allowedTouchTypes = []
+            cancel.allowedPressTypes = [NSNumber(value: UIPress.PressType.menu.rawValue)]
+            cancel.delegate = self
+            window.addGestureRecognizer(cancel)
+        }
+
+        /// 从旧窗口移除识别器。
+        func detach() {
+            hold.view?.removeGestureRecognizer(hold)
+            cancel.view?.removeGestureRecognizer(cancel)
+        }
+
+        /// 按下时确定方向，拒绝菜单、弹窗和其他控件上的按键。
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+            if gestureRecognizer === cancel {
+                return press.type == .menu && (hold.state == .began || hold.state == .changed)
+            }
+            guard let direction = callbacks?.direction(press.type) else { return false }
+            self.direction = direction
+            return true
+        }
+
+        /// 长按期间独立识别返回键，避免方向键松开时仍然跳转。
+        @objc private func cancelHold() {
+            callbacks?.onCancel()
+        }
+
+        /// 时间轴的焦点识别器也需要方向键，允许两者同时跟踪长按。
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
+        }
+
+        /// 松手提交，系统取消手势时仅清除预览。
+        @objc private func handleHold() {
+            switch hold.state {
+            case .began: callbacks?.onStart(direction)
+            case .ended: callbacks?.onFinish(true)
+            case .cancelled: callbacks?.onFinish(false)
+            default: break
+            }
+        }
+    }
+}
+
+/// 使用单调时钟计算长按位移，短片保留精度，长片可跨越多分钟。
+private struct TVSeekPreview {
+    let origin: Double
+    let duration: Double
+    let direction: Double
+    let started = ProcessInfo.processInfo.systemUptime
+
+    /// 起步精调，随后平滑加速，持续按住四秒后可跨越大片段。
+    var target: Double {
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+        let ramp = min(max(elapsed - 0.6, 0), 3.4)
+        let base = min(20, duration / 15)
+        let peak = min(360, duration / 12)
+        let distance = min(10, duration / 12) + base * elapsed
+            + (peak - base) * (ramp * ramp / 6.8 + max(elapsed - 4, 0))
+        return min(max(origin + direction * distance, 0), duration)
+    }
+}
+
 /// 把 Siri Remote 触控区的连续平移手势转发给 SwiftUI 时间轴。
 private struct TVRemotePanGestureView: UIViewRepresentable {
     let isEnabled: Bool
@@ -474,8 +577,6 @@ private struct TVSeekBar: View {
     @Environment(\.isFocused) private var isFocused
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var scrubStartValue: Double?
-    @State private var directionalSeekTarget: Double?
-    @State private var directionalRepeatCount = 0
 
     var body: some View {
         GeometryReader { proxy in
@@ -511,13 +612,14 @@ private struct TVSeekBar: View {
         .scaleEffect(showsFocus ? 1.012 : 1)
         .shadow(color: showsFocus ? KanataTheme.accent.opacity(0.24) : .clear, radius: 16, y: 6)
         .animation(reduceMotion ? nil : .snappy(duration: 0.20), value: showsFocus)
-        .onKeyPress(keys: [.leftArrow, .rightArrow], phases: .all, action: handleDirectionalKeyPress)
         .onMoveCommand(perform: handleMove)
         .onTapGesture(perform: onTogglePlayback)
         .onChange(of: showsFocus) { _, focused in
-            if !focused { finishDirectionalSeek() }
+            if !focused, scrubStartValue != nil {
+                scrubStartValue = nil
+                onSeek(value)
+            }
         }
-        .onDisappear(perform: finishDirectionalSeek)
         .accessibilityLabel("播放进度")
         .accessibilityValue("已播放 \(Int(value)) 秒，共 \(Int(duration)) 秒")
         .accessibilityAdjustableAction(adjustAccessibilityValue)
@@ -569,45 +671,6 @@ private struct TVSeekBar: View {
         return min(max(start + duration * acceleratedProgress, 0), duration)
     }
 
-    /// 处理遥控器方向键的按下、连发与松开阶段，长按时连续加速预览进度。
-    /// - Parameter press: SwiftUI 转发的左右方向按键事件。
-    /// - Returns: 焦点在时间轴上时接管事件，否则交回系统。
-    private func handleDirectionalKeyPress(_ press: KeyPress) -> KeyPress.Result {
-        guard showsFocus else { return .ignored }
-        let direction = press.key == .leftArrow ? -1.0 : 1.0
-        if press.phase.contains(.down) {
-            directionalRepeatCount = 0
-            updateDirectionalSeek(direction: direction, isRepeated: false)
-        } else if press.phase.contains(.repeat) {
-            directionalRepeatCount += 1
-            updateDirectionalSeek(direction: direction, isRepeated: true)
-        } else if press.phase.contains(.up) {
-            finishDirectionalSeek()
-        }
-        return .handled
-    }
-
-    /// 更新方向键连续拖动的预览位置，按住时间越长步进越快。
-    /// - Parameters:
-    ///   - direction: -1 表示后退，1 表示前进。
-    ///   - isRepeated: 当前是否为系统产生的按键连发事件。
-    private func updateDirectionalSeek(direction: Double, isRepeated: Bool) {
-        let baseStep = duration >= 7_200 ? 30.0 : 10.0
-        let acceleration = isRepeated ? min(0.5 + Double(directionalRepeatCount) / 10, 3) : 1
-        let start = directionalSeekTarget ?? value
-        let target = min(max(start + direction * baseStep * acceleration, 0), duration)
-        directionalSeekTarget = target
-        onScrubChanged(target)
-    }
-
-    /// 在方向键松开或时间轴失焦时统一提交最终播放位置。
-    private func finishDirectionalSeek() {
-        guard let target = directionalSeekTarget else { return }
-        directionalSeekTarget = nil
-        directionalRepeatCount = 0
-        onSeek(target)
-    }
-
     /// 处理遥控器方向键，短视频每次十秒，长视频每次三十秒。
     /// - Parameter direction: Siri Remote 当前移动方向。
     private func handleMove(_ direction: MoveCommandDirection) {
@@ -656,32 +719,23 @@ private struct TVPlayerActionLabel: View {
                 .font(.system(size: 25, weight: .medium))
                 .foregroundStyle(isFocused ? Color.black : (isActive ? KanataTheme.accent : .white))
                 .frame(width: 28)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 24, weight: .medium))
+            Text(title)
+                .font(.system(size: 26, weight: .medium))
+                .lineLimit(1)
+            if let detail {
+                Text(detail)
+                    .font(.system(size: 21).monospacedDigit())
+                    .foregroundStyle(isFocused ? Color.black.opacity(0.65) : Color.white.opacity(0.72))
                     .lineLimit(1)
-                if let detail {
-                    Text(detail)
-                        .font(.system(size: 17).monospacedDigit())
-                        .foregroundStyle(isFocused ? Color.black.opacity(0.65) : Color.white.opacity(0.68))
-                        .lineLimit(1)
-                }
             }
         }
         .foregroundStyle(isFocused ? Color.black : Color.white)
         .padding(.horizontal, 15)
-        .frame(minWidth: 108, minHeight: 58, alignment: .center)
+        .frame(minWidth: 118, minHeight: 66, alignment: .center)
         .background(isFocused ? Color.white : .clear, in: Capsule())
-        .scaleEffect(isFocused ? 1.055 : 1)
+        .scaleEffect(isFocused && !reduceMotion ? 1.035 : 1)
         .animation(reduceMotion ? nil : .snappy(duration: 0.20), value: isFocused)
         .contentShape(Capsule(style: .continuous))
-    }
-
-    /// 返回快捷操作当前状态对应的玻璃染色。
-    private var actionTint: Color? {
-        if isFocused { return KanataTheme.accent.opacity(0.58) }
-        if isActive { return KanataTheme.accent.opacity(0.18) }
-        return Color.black.opacity(0.08)
     }
 }
 
@@ -701,138 +755,170 @@ private struct TVPlayerActionButtonStyle: ButtonStyle {
 private struct TVPlayerQuickMenuRowStyle: ButtonStyle {
     @Environment(\.isFocused) private var isFocused
 
-    /// 让聚焦行使用主题底色与白字，避免高亮后文字丢失。
+    /// 使用实色焦点，让当前菜单行在视频上清晰可见。
     /// - Parameter configuration: SwiftUI 按钮状态。
     /// - Returns: 适合遥控器上下选择的整行按钮。
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(Color.white)
+            .foregroundStyle(isFocused ? Color.black : .white)
             .padding(.horizontal, 18)
-            .frame(maxWidth: .infinity, minHeight: 62)
-            .background(isFocused ? Color.white.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16).strokeBorder(isFocused ? .white.opacity(0.9) : .clear, lineWidth: 2)
-            }
+            .frame(maxWidth: .infinity, minHeight: 72)
+            .background(isFocused ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 14))
             .focusEffectDisabled()
             .opacity(configuration.isPressed ? 0.74 : 1)
-            .scaleEffect(isFocused ? 1.025 : 1)
     }
 }
 
-/// Apple TV 播放页右侧的轻量播放选项浮层。
+/// Apple TV 电视播放选项支持直接选择数值，焦点从子菜单返回原行。
 private struct TVPlayerQuickSettingsPanel: View {
-    let playbackRate: Double
-    let scalingMode: PlayerScalingMode
-    let subtitleDetail: String
-    let onCycleRate: () -> Void
-    let onCycleScaling: () -> Void
+    @Binding var playbackRate: Double
+    @Binding var scalingMode: PlayerScalingMode
+    let duration: Double
+    let currentTime: Double
+    let timeLabel: (Double) -> String
+    let onJump: (Double) -> Void
     let onRestart: () -> Void
     let onOpenSubtitles: () -> Void
     let onOpenSettings: () -> Void
+    let initialFocus: Action
+    let onDismiss: () -> Void
+    @State private var showsJumpPoints = false
+    @State private var returnAction: Action?
     @FocusState private var focusedAction: Action?
 
-    /// 浮层内可由遥控器选择的操作。
-    private enum Action: Hashable {
-        case speed
-        case scaling
-        case restart
-        case subtitles
-        case settings
+    /// 从二级页面返回时恢复原来的入口。
+    enum Action: Hashable {
+        case speed, scaling, jump, restart, subtitles, settings
+        case point(Double)
     }
 
     var body: some View {
-        PlayerGlassEffectGroup(spacing: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("播放选项")
-                    .font(.system(size: 30, weight: .semibold))
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 12)
-
-                Button(action: onCycleRate) {
-                    quickMenuLabel(
-                        title: "播放速度",
-                        value: playbackRateText,
-                        symbol: "gauge.with.dots.needle.50percent"
-                    )
-                }
-                .buttonStyle(TVPlayerQuickMenuRowStyle())
-                .focused($focusedAction, equals: .speed)
-
-                Button(action: onCycleScaling) {
-                    quickMenuLabel(title: "画面比例", value: scalingMode.title, symbol: "rectangle.inset.filled")
-                }
-                .buttonStyle(TVPlayerQuickMenuRowStyle())
-                .focused($focusedAction, equals: .scaling)
-
-                Button(action: onRestart) {
-                    quickMenuLabel(title: "从头播放", value: nil, symbol: "backward.end.fill")
-                }
-                .buttonStyle(TVPlayerQuickMenuRowStyle())
-                .focused($focusedAction, equals: .restart)
-
-                Button(action: onOpenSubtitles) {
-                    quickMenuLabel(title: "字幕与音轨", value: subtitleDetail, symbol: "captions.bubble.fill")
-                }
-                .buttonStyle(TVPlayerQuickMenuRowStyle())
-                .focused($focusedAction, equals: .subtitles)
-
-                Button(action: onOpenSettings) {
-                    quickMenuLabel(title: "全部播放设置", value: nil, symbol: "slider.horizontal.3")
-                }
-                .buttonStyle(TVPlayerQuickMenuRowStyle())
-                .focused($focusedAction, equals: .settings)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(showsJumpPoints ? "跳转至" : "播放选项")
+                .font(.system(size: 34, weight: .semibold))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 18)
+            if showsJumpPoints {
+                jumpGrid
+            } else {
+                options
             }
         }
+        .buttonStyle(TVPlayerQuickMenuRowStyle())
+        .environment(\.colorScheme, .dark)
+        .foregroundStyle(.white)
         .padding(24)
         .frame(width: 540)
-        .background(Color(white: 0.07).opacity(0.96), in: RoundedRectangle(cornerRadius: 26))
+        .background(Color(white: 0.07).opacity(0.97), in: RoundedRectangle(cornerRadius: 26))
         .shadow(color: .black.opacity(0.30), radius: 28, y: 14)
         .focusSection()
-        .onAppear(perform: focusInitialAction)
-    }
-
-    /// 构建浮层中图标、标题和值对齐的单行标签。
-    /// - Parameters:
-    ///   - title: 操作标题。
-    ///   - value: 当前选项值。
-    ///   - symbol: SF Symbol 名称。
-    /// - Returns: 可放入整行按钮的标签。
-    private func quickMenuLabel(title: String, value: String?, symbol: String) -> some View {
-        HStack(spacing: 14) {
-            Image(systemName: symbol)
-                .font(.system(size: 23, weight: .medium))
-                .frame(width: 28)
-            Text(title)
-                .font(.system(size: 25, weight: .medium))
-                .fixedSize()
-            Spacer()
-            if let value {
-                Text(value)
-                    .font(.system(size: 22, weight: .medium))
-                    .opacity(0.72)
-                    .lineLimit(1)
+        .onExitCommand {
+            if showsJumpPoints {
+                showsJumpPoints = false
+            } else {
+                onDismiss()
             }
-            Image(systemName: "chevron.right")
-                .font(.system(size: 17, weight: .semibold))
-                .opacity(0.54)
+        }
+        .task(id: showsJumpPoints) {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            if showsJumpPoints {
+                focusedAction = .point(jumpPoints.last(where: { $0 <= currentTime }) ?? 0)
+            } else {
+                focusedAction = returnAction ?? initialFocus
+            }
         }
     }
 
-    /// 返回播放倍率在浮层中的简短文案。
-    private var playbackRateText: String {
-        abs(playbackRate - 1) < 0.001 ? "正常" : "\(playbackRate.formatted())×"
+    /// 常用操作直接显示当前值。
+    @ViewBuilder
+    private var options: some View {
+        Menu {
+            Picker("播放速度", selection: $playbackRate) {
+                ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4], id: \.self) { rate in
+                    Text(rate == 1 ? "正常" : "\(rate.formatted())×").tag(rate)
+                }
+            }
+        } label: {
+            quickMenuLabel("播放速度", value: playbackRate == 1 ? "正常" : "\(playbackRate.formatted())×", symbol: "speedometer")
+        }
+        .focused($focusedAction, equals: .speed)
+
+        Menu {
+            Picker("画面比例", selection: $scalingMode) {
+                ForEach(PlayerScalingMode.allCases) { mode in Text(mode.title).tag(mode) }
+            }
+        } label: {
+            quickMenuLabel("画面比例", value: scalingMode.title, symbol: "rectangle.inset.filled")
+        }
+        .focused($focusedAction, equals: .scaling)
+
+        Button(action: onOpenSubtitles) {
+            quickMenuLabel("字幕与音轨", symbol: "captions.bubble")
+        }
+        .focused($focusedAction, equals: .subtitles)
+
+        Divider().padding(.vertical, 8).padding(.horizontal, 16)
+        if duration.isFinite, duration > 0 {
+            Button {
+                returnAction = .jump
+                showsJumpPoints = true
+            } label: {
+                quickMenuLabel("跳转至", value: timeLabel(currentTime), symbol: "clock")
+            }
+            .focused($focusedAction, equals: .jump)
+        }
+        Button(action: onRestart) {
+            quickMenuLabel("从头播放", symbol: "backward.end", opensMenu: false)
+        }
+        .focused($focusedAction, equals: .restart)
+
+        Button(action: onOpenSettings) {
+            quickMenuLabel("全部播放设置", symbol: "slider.horizontal.3")
+        }
+        .focused($focusedAction, equals: .settings)
     }
 
-    /// 浮层出现后把焦点稳定放到第一行。
-    private func focusInitialAction() {
-        Task { @MainActor in
-            await Task.yield()
-            focusedAction = .speed
+    /// 在原面板内展示所有时间点，默认聚焦当前播放区间。
+    private var jumpGrid: some View {
+        let points = jumpPoints
+        return LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+            ForEach(points, id: \.self) { point in
+                Button { onJump(point) } label: {
+                    Text(timeLabel(point))
+                        .font(.system(size: 28, weight: .medium).monospacedDigit())
+                        .frame(maxWidth: .infinity)
+                }
+                .focused($focusedAction, equals: .point(point))
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+    }
+
+    /// 把影片按整秒、整分或整刻钟划成约十个可直接定位的时间点。
+    private var jumpPoints: [Double] {
+        let intervals: [Double] = [1, 5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600]
+        let step = intervals.first { duration <= $0 * 12 } ?? ceil(duration / 12)
+        return Array(stride(from: 0, to: duration, by: step))
+    }
+
+    /// 仅下一级有内容的菜单显示箭头，数值与右边缘对齐。
+    private func quickMenuLabel(_ title: String, value: String? = nil, symbol: String, opensMenu: Bool = true) -> some View {
+        HStack(spacing: 18) {
+            Image(systemName: symbol).font(.system(size: 24)).frame(width: 32)
+            Text(title).font(.system(size: 27, weight: .medium)).fixedSize()
+            Spacer()
+            if let value {
+                Text(value).font(.system(size: 24).monospacedDigit()).opacity(0.76)
+            }
+            if opensMenu {
+                Image(systemName: "chevron.right").font(.system(size: 17, weight: .semibold)).opacity(0.6)
+            }
         }
     }
 }
 
-/// Apple TV 播放页底部的横向分集玻璃架。
+/// 播放器分集列表。
 private struct TVPlayerEpisodeShelf: View {
     @Environment(MediaSpace.self) private var space
     let items: [LibraryItem]
@@ -1067,6 +1153,8 @@ struct PlayerScreen: View {
     @State private var playbackRouteMode = PlaybackRouteMode.automatic
     #if os(tvOS)
     @State private var isShowingTVQuickSettings = false
+    @State private var tvScan: TVSeekPreview?
+    @State private var quickReturn: TVPlayerQuickSettingsPanel.Action?
     @State private var isTVRemoteSeekPending = false
     @State private var lastTVExitCommandDate = Date.distantPast
     @FocusState private var tvFocusedControl: TVPlayerFocus?
@@ -1169,8 +1257,9 @@ struct PlayerScreen: View {
                 }
             }
             #if os(tvOS)
-            externalSubtitleOverlay(bottomInset: shouldShowPlayerControls ? 322 : 64)
-                .padding(.trailing, isShowingTVQuickSettings ? 620 : 0)
+            externalSubtitleOverlay(bottomInset: shouldShowPlayerControls && tvPanelInset == 0 ? 322 : 64)
+                .padding(.trailing, tvPanelInset)
+                .opacity(tvScan == nil ? 1 : 0)
             if isShowingPlaylist {
                 TVPlayerEpisodeShelf(
                     items: items,
@@ -1215,20 +1304,36 @@ struct PlayerScreen: View {
                     .playerGlassSurface(cornerRadius: 18, tint: Color.black.opacity(0.22))
                     .shadow(color: .black.opacity(0.20), radius: 14, y: 6)
                     .foregroundStyle(.white)
+                    #if os(tvOS)
+                    .padding(.trailing, tvPanelInset)
+                    #endif
                     .transition(.opacity)
             }
         }
         }
         #if os(tvOS)
+        .background {
+            TVSeekHold(direction: tvSeekDirection, onStart: beginTVScan, onFinish: finishTVScan) {
+                if tvScan != nil { handleTVExitCommand() }
+            }
+        }
+        .overlay {
+            if let tvScan { tvScanOverlay(tvScan) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            finishTVScan(false)
+        }
         .onPlayPauseCommand {
+            finishTVScan(false)
             togglePlayback()
             setControlsVisible(true)
         }
-        .onExitCommand(perform: handleTVExitCommand)
+        .onExitCommand(perform: tvExitAction)
         .onChange(of: shouldShowPlayerControls) { _, visible in
             synchronizeTVPlayerFocus(isVisible: visible)
         }
         .onChange(of: viewModel.state) { _, state in
+            if state != .ready { finishTVScan(false) }
             synchronizeTVPlayerFocus(for: state)
         }
         .onChange(of: tvFocusedControl) { _, focus in
@@ -1251,6 +1356,9 @@ struct PlayerScreen: View {
             controlsTask?.cancel()
             sleepTask?.cancel()
             subtitleFetchTask?.cancel()
+            #if os(tvOS)
+            tvScan = nil
+            #endif
             viewModel.teardown()
             setIdleTimerDisabled(false)
             #if os(iOS)
@@ -1746,6 +1854,8 @@ struct PlayerScreen: View {
     private var controlsLayer: some View {
         #if os(tvOS)
         tvControlsLayer
+            .opacity(isShowingPlaybackPanel || isShowingDanmakuPanel || isShowingTVQuickSettings ? 0 : 1)
+            .mask { Rectangle().fill(tvScan == nil ? Color.white : .clear) }
             .disabled(isShowingPlaybackPanel || isShowingDanmakuPanel || isShowingTVQuickSettings || isShowingPlaylist)
         #else
         touchControlsLayer
@@ -1787,7 +1897,13 @@ struct PlayerScreen: View {
                 Spacer()
 
                 VStack(alignment: .leading, spacing: 14) {
-                    tvNowPlayingMetadata
+                    if tvFocusedControl == .progress {
+                        Label("长按左右键快速定位，松开跳转", systemImage: "arrow.left.and.right")
+                            .font(.system(size: 26, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        tvNowPlayingMetadata
+                    }
 
                     HStack(spacing: 12) {
                         Text(timeLabel(currentTime))
@@ -1851,7 +1967,7 @@ struct PlayerScreen: View {
         .frame(maxWidth: 1200, alignment: .leading)
     }
 
-    /// Apple TV 底部的固定宽度快捷操作，未聚焦时保持轻量。
+    /// 底栏各操作使用同一基线，状态紧跟标题展示。
     private var tvPlaybackActionRow: some View {
         HStack(alignment: .center, spacing: 6) {
             if items.count > 1 {
@@ -1871,9 +1987,9 @@ struct PlayerScreen: View {
 
             Button(action: presentSubtitleOptions) {
                 TVPlayerActionLabel(
-                    symbol: "captions.bubble.fill",
-                    title: "字幕",
-                    detail: externalSubtitleName == nil ? nil : "已加载",
+                    symbol: "captions.bubble",
+                    title: "字幕与音轨",
+                    detail: nil,
                     isActive: isExternalSubtitleEnabled && externalSubtitleName != nil
                 )
             }
@@ -1886,7 +2002,7 @@ struct PlayerScreen: View {
                 TVPlayerActionLabel(
                     symbol: settings.danmakuConfig.enabled ? "text.bubble.fill" : "text.bubble",
                     title: "弹幕",
-                    detail: settings.danmakuConfig.enabled ? "开启" : "关闭",
+                    detail: settings.danmakuConfig.enabled ? "开" : "关",
                     isActive: settings.danmakuConfig.enabled
                 )
             }
@@ -1942,6 +2058,7 @@ struct PlayerScreen: View {
     private var tvTransportRow: some View {
         HStack(spacing: 14) {
             Button {
+                guard tvScan == nil else { return }
                 commitSeek(to: currentTime - 10)
                 showOSD("后退 10 秒")
             } label: {
@@ -1983,6 +2100,7 @@ struct PlayerScreen: View {
             }
 
             Button {
+                guard tvScan == nil else { return }
                 commitSeek(to: currentTime + 10)
                 showOSD("前进 10 秒")
             } label: {
@@ -1995,6 +2113,12 @@ struct PlayerScreen: View {
         }
     }
 
+    /// 将字幕和操作提示居中放在抽屉以外的画面区域。
+    private var tvPanelInset: CGFloat {
+        if isShowingTVQuickSettings { return 540 + 74 }
+        return isShowingPlaybackPanel || isShowingDanmakuPanel ? 820 + 38 : 0
+    }
+
     /// Apple TV 右侧浮动播放选项，保持视频和时间轴可见。
     private var tvQuickSettingsOverlay: some View {
         VStack {
@@ -2002,21 +2126,26 @@ struct PlayerScreen: View {
             HStack {
                 Spacer()
                 TVPlayerQuickSettingsPanel(
-                    playbackRate: viewModel.playbackRate,
-                    scalingMode: scalingMode,
-                    subtitleDetail: externalSubtitleName ?? "自动",
-                    onCycleRate: cycleTVPlaybackRate,
-                    onCycleScaling: cycleTVScalingMode,
+                    playbackRate: Binding(get: { viewModel.playbackRate }, set: viewModel.setPlaybackRate),
+                    scalingMode: $scalingMode,
+                    duration: viewModel.duration,
+                    currentTime: currentTime,
+                    timeLabel: timeLabel,
+                    onJump: { target in
+                        commitTVSeek(target)
+                        dismissTVQuickSettings(returningTo: .progress)
+                    },
                     onRestart: restartFromTVQuickSettings,
                     onOpenSubtitles: openSubtitleOptionsFromTVQuickSettings,
-                    onOpenSettings: openPlaybackOptionsFromTVQuickSettings
+                    onOpenSettings: openPlaybackOptionsFromTVQuickSettings,
+                    initialFocus: quickReturn ?? .speed,
+                    onDismiss: { dismissTVQuickSettings() }
                 )
             }
             Spacer(minLength: 0)
         }
         .padding(.trailing, 74)
         .background(Color.black.opacity(0.08))
-        .onExitCommand(perform: dismissTVQuickSettings)
     }
 
     /// Apple TV 完整播放设置使用不超过半屏的右侧抽屉。
@@ -2026,14 +2155,13 @@ struct PlayerScreen: View {
                 .allowsHitTesting(false)
             playbackOptionsPanel(onDismissPanel: dismissTVPlaybackOptions)
                 .frame(width: 820)
-                .playerGlassSurface(cornerRadius: 38, tint: Color.black.opacity(0.30))
-                .clipShape(RoundedRectangle(cornerRadius: 38, style: .continuous))
+                .environment(\.colorScheme, .dark)
+                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
                 .shadow(color: .black.opacity(0.34), radius: 32, y: 14)
                 .padding(.vertical, 34)
                 .padding(.trailing, 38)
         }
         .background(Color.black.opacity(0.16))
-        .onExitCommand(perform: dismissTVPlaybackOptions)
     }
 
     /// Apple TV 弹幕设置沿用与播放设置一致的半屏右侧抽屉。
@@ -2057,8 +2185,8 @@ struct PlayerScreen: View {
                 onDismissPanel: dismissTVDanmakuSettings
             )
             .frame(width: 820)
-            .playerGlassSurface(cornerRadius: 38, tint: Color.black.opacity(0.30))
-            .clipShape(RoundedRectangle(cornerRadius: 38, style: .continuous))
+            .environment(\.colorScheme, .dark)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
             .shadow(color: .black.opacity(0.34), radius: 32, y: 14)
             .padding(.vertical, 34)
             .padding(.trailing, 38)
@@ -2530,6 +2658,80 @@ struct PlayerScreen: View {
     }
 
     #if os(tvOS)
+    /// 限制长按作用域，菜单中保留正常的方向导航。
+    private func tvSeekDirection(_ press: UIPress.PressType) -> Double? {
+        guard case .ready = viewModel.state, viewModel.duration.isFinite, viewModel.duration > 0,
+              !isInteractionLocked, !isShowingTVQuickSettings, !isShowingPlaybackPanel,
+              !isShowingDanmakuPanel, !isShowingPlaylist, !isConfirmingExit,
+              !isCandidatePageCoveringPlayback, danmakuOperationError == nil else { return nil }
+        if press == .select, shouldShowPlayerControls {
+            if tvFocusedControl == .forward { return 1 }
+            if tvFocusedControl == .rewind { return -1 }
+        }
+        guard !shouldShowPlayerControls || tvFocusedControl == .progress || tvFocusedControl == .playPause else { return nil }
+        switch press {
+        case .leftArrow: return -1
+        case .rightArrow: return 1
+        default: return nil
+        }
+    }
+
+    /// 长按达到阈值后只预览时间，不反复请求网络视频或写入观看记录。
+    private func beginTVScan(_ direction: Double) {
+        guard tvScan == nil, !isSeeking, viewModel.duration > 0 else { return }
+        controlsTask?.cancel()
+        osdTask?.cancel()
+        osdText = nil
+        tvScan = TVSeekPreview(origin: currentTime, duration: viewModel.duration, direction: direction)
+    }
+
+    /// 松手只执行一次跳转，保持播放或暂停状态以及原有控件可见性。
+    private func finishTVScan(_ commit: Bool) {
+        guard let scan = tvScan else { return }
+        tvScan = nil
+        guard commit else {
+            if shouldShowPlayerControls { scheduleControlsHide() }
+            return
+        }
+        let target = scan.target
+        isTVRemoteSeekPending = !shouldShowPlayerControls
+        commitSeek(to: target)
+        if shouldShowPlayerControls { tvFocusedControl = .progress }
+        showOSD("跳转至 \(timeLabel(target))")
+    }
+
+    /// 长按过程中显示目标时间、位移和完整时间轴，播放画面继续保持原速。
+    private func tvScanOverlay(_ scan: TVSeekPreview) -> some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24)) { _ in
+            let target = scan.target
+            VStack(alignment: .leading, spacing: 20) {
+                HStack(alignment: .firstTextBaseline, spacing: 22) {
+                    Image(systemName: scan.direction > 0 ? "forward.fill" : "backward.fill")
+                        .font(.system(size: 36))
+                    Text(timeLabel(target)).font(.system(size: 58, weight: .semibold))
+                    Text((scan.direction > 0 ? "+" : "−") + timeLabel(abs(target - scan.origin)))
+                        .font(.system(size: 30)).foregroundStyle(.white.opacity(0.8))
+                    Spacer()
+                    Text("松开跳转  ·  返回取消").font(.system(size: 26))
+                }
+                ProgressView(value: target, total: scan.duration).tint(.white)
+                HStack {
+                    Text("00:00")
+                    Spacer()
+                    Text(timeLabel(scan.duration))
+                }
+                .font(.system(size: 24))
+            }
+            .monospacedDigit()
+            .foregroundStyle(.white)
+            .padding(.horizontal, 96)
+            .padding(.bottom, 76)
+            .frame(maxHeight: .infinity, alignment: .bottom)
+            .background(LinearGradient(colors: [.clear, .clear, .black.opacity(0.92)], startPoint: .top, endPoint: .bottom))
+            .allowsHitTesting(false)
+        }
+    }
+
     /// 时间轴拖动过程中只更新预览位置，松手前不重复向解码器提交跳转。
     /// - Parameter target: 遥控器当前预览的目标秒数。
     private func previewTVSeek(_ target: Double) {
@@ -2542,6 +2744,7 @@ struct PlayerScreen: View {
     /// 提交 Apple TV 时间轴的最终目标并保持控制层可见。
     /// - Parameter target: 用户松开方向键或触控区时的目标秒数。
     private func commitTVSeek(_ target: Double) {
+        guard tvScan == nil else { return }
         currentTime = target
         commitSeek(to: target)
         showOSD("跳转至 \(timeLabel(target))")
@@ -2642,7 +2845,7 @@ struct PlayerScreen: View {
     /// 收起右侧弹幕设置并恢复弹幕设置入口焦点。
     private func dismissTVDanmakuSettings() {
         isShowingDanmakuPanel = false
-        tvFocusedControl = .danmakuSettings
+        restoreTVFocus(.danmakuSettings)
         setControlsVisible(true)
     }
 
@@ -2670,6 +2873,7 @@ struct PlayerScreen: View {
         controlsTask?.cancel()
         #if os(tvOS)
         isShowingTVQuickSettings = false
+        quickReturn = nil
         tvFocusedControl = nil
         #endif
         playbackPanelStartsAtSubtitles = true
@@ -2677,27 +2881,43 @@ struct PlayerScreen: View {
     }
 
     #if os(tvOS)
-    /// 收起右侧完整播放设置并恢复“更多”入口焦点。
+    /// 等焦点所属的控件重新挂载后，返回原来的操作位置。
+    private func restoreTVFocus(_ focus: TVPlayerFocus) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard shouldShowPlayerControls, !isShowingTVQuickSettings, !isShowingPlaybackPanel,
+                  !isShowingDanmakuPanel, !isShowingPlaylist else { return }
+            tvFocusedControl = focus
+        }
+    }
+
+    /// 收起播放设置时沿原路径返回快捷菜单或底栏。
     private func dismissTVPlaybackOptions() {
         isShowingPlaybackPanel = false
-        tvFocusedControl = .more
-        setControlsVisible(true)
+        if quickReturn != nil {
+            isShowingTVQuickSettings = true
+        } else {
+            restoreTVFocus(playbackPanelStartsAtSubtitles ? .subtitle : .more)
+            setControlsVisible(true)
+        }
     }
 
     /// 展开右侧轻量播放选项浮层。
     private func presentTVQuickSettings() {
+        quickReturn = nil
         controlsTask?.cancel()
         isShowingTVQuickSettings = true
         tvFocusedControl = nil
     }
 
-    /// 收起右侧轻量播放选项，并把焦点放回“更多”。
-    private func dismissTVQuickSettings() {
+    /// 收起播放选项，选定时间后回到进度条以便继续微调。
+    private func dismissTVQuickSettings(returningTo focus: TVPlayerFocus = .more) {
         guard isShowingTVQuickSettings else { return }
         Task { @MainActor in
             await Task.yield()
             isShowingTVQuickSettings = false
-            tvFocusedControl = .more
+            quickReturn = nil
+            restoreTVFocus(focus)
             scheduleControlsHide()
         }
     }
@@ -2716,23 +2936,6 @@ struct PlayerScreen: View {
         scheduleControlsHide()
     }
 
-    /// 在常用倍率之间循环切换，避免为单个选项打开新页面。
-    private func cycleTVPlaybackRate() {
-        let rates: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 2]
-        let currentIndex = rates.firstIndex { abs($0 - viewModel.playbackRate) < 0.001 } ?? 2
-        let next = rates[(currentIndex + 1) % rates.count]
-        viewModel.setPlaybackRate(next)
-        showOSD(abs(next - 1) < 0.001 ? "播放速度：正常" : "播放速度：\(next.formatted())×")
-    }
-
-    /// 在适应、填充和拉伸三种画面比例之间循环切换。
-    private func cycleTVScalingMode() {
-        let modes = PlayerScalingMode.allCases
-        let currentIndex = modes.firstIndex(of: scalingMode) ?? 0
-        scalingMode = modes[(currentIndex + 1) % modes.count]
-        showOSD("画面比例：\(scalingMode.title)")
-    }
-
     /// 从头播放并收起轻量设置浮层。
     private func restartFromTVQuickSettings() {
         commitSeek(to: 0)
@@ -2747,14 +2950,14 @@ struct PlayerScreen: View {
 
     /// 从轻量浮层进入右侧完整设置抽屉。
     private func openPlaybackOptionsFromTVQuickSettings() {
-        isShowingTVQuickSettings = false
         presentPlaybackOptions()
+        quickReturn = .settings
     }
 
     /// 从快捷菜单直达字幕设置区域。
     private func openSubtitleOptionsFromTVQuickSettings() {
-        isShowingTVQuickSettings = false
         presentSubtitleOptions()
+        quickReturn = .subtitles
     }
 
     /// 控件隐藏时响应遥控器中间确认键，切换播放状态并显示控制层。
@@ -2792,17 +2995,24 @@ struct PlayerScreen: View {
         }
     }
 
+    /// 设置页的导航栈自行处理返回，避免播放器同时关闭整层菜单。
+    private var tvExitAction: (() -> Void)? {
+        if isShowingPlaybackPanel || isShowingTVQuickSettings { return nil }
+        return handleTVExitCommand
+    }
+
     /// 菜单键第一次隐藏播放控件，控件已隐藏时再执行返回。
     private func handleTVExitCommand() {
         let now = Date()
+        if tvScan != nil {
+            lastTVExitCommandDate = now
+            finishTVScan(false)
+            return
+        }
         guard now.timeIntervalSince(lastTVExitCommandDate) > 0.45 else { return }
         lastTVExitCommandDate = now
         if isShowingTVQuickSettings {
             dismissTVQuickSettings()
-            return
-        }
-        if isShowingPlaybackPanel {
-            dismissTVPlaybackOptions()
             return
         }
         if isShowingDanmakuPanel {
@@ -2873,6 +3083,7 @@ struct PlayerScreen: View {
     /// 在画面焦点下响应左右跳转，只显示操作提示并保持控件条隐藏。
     /// - Parameter seconds: 正数快进，负数快退。
     private func seekFromTVRemote(by seconds: Double) {
+        guard tvScan == nil else { return }
         let target = min(max(currentTime + seconds, 0), max(viewModel.duration, 0))
         isTVRemoteSeekPending = true
         currentTime = target
@@ -3395,7 +3606,7 @@ struct PlayerScreen: View {
         controlsTask?.cancel()
         guard isPlaying, !isSeeking else { return }
         #if os(tvOS)
-        guard !isShowingTVQuickSettings,
+        guard shouldShowPlayerControls, tvScan == nil, !isShowingTVQuickSettings,
               !isShowingPlaybackPanel,
               !isShowingDanmakuPanel,
               !isShowingPlaylist else { return }
@@ -4674,6 +4885,7 @@ private struct SubtitleCenterView: View {
     let onSelectBrowsedSubtitle: (ExternalSubtitleResource) -> Void
     let onSelectOnline: (OnlineSubtitleCandidate) async -> Bool
     @Environment(AppSettings.self) private var settings
+    @Environment(\.dismiss) private var dismiss
     @State private var query: String
     @State private var onlineCandidates: [OnlineSubtitleCandidate] = []
     @State private var isSearching = false
@@ -4737,7 +4949,14 @@ private struct SubtitleCenterView: View {
             KanataAmbientBackground()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: sectionSpacing) {
+                    #if os(tvOS)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("字幕中心").font(.system(size: 32, weight: .semibold))
+                        Text(searchTitle).font(.system(size: 24)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    #else
                     heroCard
+                    #endif
                     directorySection
                     onlineSection
                 }
@@ -4748,8 +4967,13 @@ private struct SubtitleCenterView: View {
             }
             .scrollIndicators(.hidden)
         }
+        #if os(tvOS)
+        .toolbar(.hidden, for: .navigationBar)
+        .onExitCommand { dismiss() }
+        #else
         .navigationTitle("字幕中心")
         .kanataInlineNavigationTitle()
+        #endif
         .task {
             if directoryResources.isEmpty { onRefreshDirectory() }
         }
@@ -4940,7 +5164,11 @@ private struct SubtitleCenterView: View {
     ) -> some View {
         HStack(spacing: 10) {
             Label(title, systemImage: symbol)
+                #if os(tvOS)
+                .font(.system(size: 27, weight: .semibold))
+                #else
                 .font(.headline)
+                #endif
                 .foregroundStyle(.primary)
             if isLoading { ProgressView().controlSize(.small) }
             Text(detail)
@@ -4968,7 +5196,12 @@ private struct SubtitleCenterView: View {
                 .frame(width: 42)
             VStack(alignment: .leading, spacing: 5) {
                 Text(resource.name)
+                    #if os(tvOS)
+                    .font(.system(size: 26, weight: .medium))
+                    .truncationMode(.middle)
+                    #else
                     .font(.headline)
+                    #endif
                     .foregroundStyle(.primary)
                     .lineLimit(2)
                 HStack(spacing: 8) {
@@ -5130,7 +5363,7 @@ private struct SubtitleCenterView: View {
     /// 返回不同设备上的页面水平安全间距。
     private var horizontalPadding: CGFloat {
         #if os(tvOS)
-        72
+        34
         #else
         20
         #endif
@@ -5139,7 +5372,7 @@ private struct SubtitleCenterView: View {
     /// 返回不同设备上的页面垂直安全间距。
     private var verticalPadding: CGFloat {
         #if os(tvOS)
-        48
+        32
         #else
         24
         #endif
@@ -5155,13 +5388,7 @@ private struct SubtitleCenterView: View {
     }
 
     /// 返回页面各功能区之间的垂直间距。
-    private var sectionSpacing: CGFloat {
-        #if os(tvOS)
-        36
-        #else
-        28
-        #endif
-    }
+    private var sectionSpacing: CGFloat { 28 }
 
     /// 返回玻璃卡片的自适应内边距。
     private var cardPadding: CGFloat {
@@ -5262,120 +5489,139 @@ struct PlaybackOptionsPanel: View {
     @FocusState private var routeEntryFocused: Bool
     @FocusState private var subtitleEntryFocused: Bool
 
+    /// 电视的字幕入口单独呈现字幕和音轨，移动端仍使用完整表单。
+    private var tracksOnly: Bool {
+        #if os(tvOS)
+        startsAtSubtitles
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 #if os(tvOS)
-                TVPlayerPanelHeader(title: "播放设置", onClose: closePanel, autofocus: false)
+                TVPlayerPanelHeader(title: tracksOnly ? "字幕与音轨" : "播放设置", onClose: closePanel, autofocus: false)
                 #endif
-            KanataSettingsForm(initialScrollTarget: startsAtSubtitles ? "subtitle-center" : nil) {
-                Section("播放") {
-                    Menu {
-                        ForEach(PlaybackRouteMode.allCases) { mode in
-                            Button {
-                                onSelectPlaybackRoute(mode)
-                            } label: {
-                                if playbackRouteMode == mode {
-                                    Label(mode.title, systemImage: "checkmark")
-                                } else {
-                                    Text(mode.title)
+            KanataSettingsForm(initialScrollTarget: startsAtSubtitles && !tracksOnly ? "subtitle-center" : nil, playerPanel: true) {
+                if !tracksOnly {
+                    Section("播放") {
+                        Menu {
+                            ForEach(PlaybackRouteMode.allCases) { mode in
+                                Button {
+                                    onSelectPlaybackRoute(mode)
+                                } label: {
+                                    if playbackRouteMode == mode {
+                                        Label(mode.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(mode.title)
+                                    }
+                                }
+                                .disabled(mode == .compatible && !isCompatibilityAvailable)
+                            }
+                        } label: {
+                            LabeledContent("播放路径", value: playbackPathLabel)
+                                #if !os(tvOS)
+                                .frame(maxWidth: .infinity, minHeight: 58)
+                                .padding(.horizontal, 14)
+                                #endif
+                        }
+                        #if !os(tvOS)
+                        .kanataDirectoryRowStyle(cornerRadius: 12)
+                        .listRowBackground(Color.clear)
+                        #endif
+                        .focused($routeEntryFocused)
+                        Menu {
+                            ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4], id: \.self) { rate in
+                                Button {
+                                    viewModel.setPlaybackRate(rate)
+                                } label: {
+                                    if abs(viewModel.playbackRate - rate) < 0.001 {
+                                        Label(playbackRateLabel(rate), systemImage: "checkmark")
+                                    } else {
+                                        Text(playbackRateLabel(rate))
+                                    }
                                 }
                             }
-                            .disabled(mode == .compatible && !isCompatibilityAvailable)
+                        } label: {
+                            LabeledContent("播放速度", value: playbackRateLabel(viewModel.playbackRate))
+                                #if !os(tvOS)
+                                .frame(maxWidth: .infinity, minHeight: 58)
+                                .padding(.horizontal, 14)
+                                #endif
                         }
-                    } label: {
-                        LabeledContent("播放路径", value: playbackPathLabel)
-                            .frame(maxWidth: .infinity, minHeight: 58)
-                            .padding(.horizontal, 14)
-                    }
-                    .kanataDirectoryRowStyle(cornerRadius: 12)
-                    .listRowBackground(Color.clear)
-                    .focused($routeEntryFocused)
-                    Menu {
-                        ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4], id: \.self) { rate in
-                            Button {
-                                viewModel.setPlaybackRate(rate)
-                            } label: {
-                                if abs(viewModel.playbackRate - rate) < 0.001 {
-                                    Label(playbackRateLabel(rate), systemImage: "checkmark")
-                                } else {
-                                    Text(playbackRateLabel(rate))
+                        #if !os(tvOS)
+                        .kanataDirectoryRowStyle(cornerRadius: 12)
+                        .listRowBackground(Color.clear)
+                        #endif
+                        #if os(tvOS)
+                        Menu {
+                            ForEach(PlaybackQueueMode.allCases) { mode in
+                                Button { queueMode = mode } label: {
+                                    if queueMode == mode { Label(mode.title, systemImage: "checkmark") }
+                                    else { Text(mode.title) }
                                 }
                             }
+                        } label: {
+                            LabeledContent("连播方式", value: queueMode.title)
                         }
-                    } label: {
-                        LabeledContent("播放速度", value: playbackRateLabel(viewModel.playbackRate))
-                            .frame(maxWidth: .infinity, minHeight: 58)
-                            .padding(.horizontal, 14)
-                    }
-                    .kanataDirectoryRowStyle(cornerRadius: 12)
-                    .listRowBackground(Color.clear)
-                    #if os(tvOS)
-                    Menu {
-                        ForEach(PlaybackQueueMode.allCases) { mode in
-                            Button { queueMode = mode } label: {
-                                if queueMode == mode { Label(mode.title, systemImage: "checkmark") }
-                                else { Text(mode.title) }
+                        Menu {
+                            ForEach(SleepTimerMode.allCases) { mode in
+                                Button { sleepMode = mode } label: {
+                                    if sleepMode == mode { Label(mode.title, systemImage: "checkmark") }
+                                    else { Text(mode.title) }
+                                }
+                            }
+                        } label: {
+                            LabeledContent("睡眠定时器", value: sleepMode.title)
+                        }
+                        Menu {
+                            ForEach(PlayerScalingMode.allCases) { mode in
+                                Button { scalingMode = mode } label: {
+                                    if scalingMode == mode { Label(mode.title, systemImage: "checkmark") }
+                                    else { Text(mode.title) }
+                                }
+                            }
+                        } label: {
+                            LabeledContent("画面比例", value: scalingMode.title)
+                        }
+                        #else
+                        Picker("连播方式", selection: $queueMode) {
+                            ForEach(PlaybackQueueMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
                             }
                         }
-                    } label: {
-                        LabeledContent("连播方式", value: queueMode.title)
-                    }
-                    Menu {
-                        ForEach(SleepTimerMode.allCases) { mode in
-                            Button { sleepMode = mode } label: {
-                                if sleepMode == mode { Label(mode.title, systemImage: "checkmark") }
-                                else { Text(mode.title) }
+                        Picker("睡眠定时器", selection: $sleepMode) {
+                            ForEach(SleepTimerMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
                             }
                         }
-                    } label: {
-                        LabeledContent("睡眠定时器", value: sleepMode.title)
-                    }
-                    Menu {
-                        ForEach(PlayerScalingMode.allCases) { mode in
-                            Button { scalingMode = mode } label: {
-                                if scalingMode == mode { Label(mode.title, systemImage: "checkmark") }
-                                else { Text(mode.title) }
+                        Picker("画面比例", selection: $scalingMode) {
+                            ForEach(PlayerScalingMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
                             }
                         }
-                    } label: {
-                        LabeledContent("画面比例", value: scalingMode.title)
+                        .pickerStyle(.segmented)
+                        #endif
                     }
-                    #else
-                    Picker("连播方式", selection: $queueMode) {
-                        ForEach(PlaybackQueueMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    Picker("睡眠定时器", selection: $sleepMode) {
-                        ForEach(SleepTimerMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    Picker("画面比例", selection: $scalingMode) {
-                        ForEach(PlayerScalingMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    #endif
-                }
 
-                Section("片头与片尾") {
-                    Button(action: onMarkIntro) {
-                        Label("将当前位置设为片头结束", systemImage: "forward.end")
-                    }
-                    Button(action: onMarkOutro) {
-                        Label("将当前位置设为片尾开始", systemImage: "flag.checkered")
-                    }
-                    if skipSegment.introEnd != nil || skipSegment.outroStart != nil {
-                        if let introEnd = skipSegment.introEnd {
-                            LabeledContent("片头结束", value: segmentTimeLabel(introEnd))
+                    Section("片头与片尾") {
+                        Button(action: onMarkIntro) {
+                            Label("将当前位置设为片头结束", systemImage: "forward.end")
                         }
-                        if let outroStart = skipSegment.outroStart {
-                            LabeledContent("片尾开始", value: segmentTimeLabel(outroStart))
+                        Button(action: onMarkOutro) {
+                            Label("将当前位置设为片尾开始", systemImage: "flag.checkered")
                         }
-                        Button("清除片头片尾位置", role: .destructive, action: onClearSkipSegment)
+                        if skipSegment.introEnd != nil || skipSegment.outroStart != nil {
+                            if let introEnd = skipSegment.introEnd {
+                                LabeledContent("片头结束", value: segmentTimeLabel(introEnd))
+                            }
+                            if let outroStart = skipSegment.outroStart {
+                                LabeledContent("片尾开始", value: segmentTimeLabel(outroStart))
+                            }
+                            Button("清除片头片尾位置", role: .destructive, action: onClearSkipSegment)
+                        }
                     }
                 }
 
@@ -5386,16 +5632,16 @@ struct PlaybackOptionsPanel: View {
                             ForEach(viewModel.audioTracks) { track in
                                 Button { viewModel.selectAudioTrack(id: track.id) } label: {
                                     if viewModel.selectedAudioTrackID == track.id {
-                                        Label(track.title, systemImage: "checkmark")
+                                        Label(audioTitle(track.title), systemImage: "checkmark")
                                     } else {
-                                        Text(track.title)
+                                        Text(audioTitle(track.title))
                                     }
                                 }
                             }
                         } label: {
                             LabeledContent(
                                 "当前音轨",
-                                value: viewModel.audioTracks.first(where: { $0.id == viewModel.selectedAudioTrackID })?.title ?? "自动"
+                                value: audioTitle(viewModel.audioTracks.first(where: { $0.id == viewModel.selectedAudioTrackID })?.title)
                             )
                         }
                         #else
@@ -5466,7 +5712,7 @@ struct PlaybackOptionsPanel: View {
                     } label: {
                         KanataRowLabel(
                             title: "字幕中心",
-                            detail: subtitleCenterDetail,
+                            detail: tracksOnly ? "选择同目录字幕或在线搜索" : subtitleCenterDetail,
                             symbol: "captions.bubble.fill"
                         )
                     }
@@ -5495,15 +5741,13 @@ struct PlaybackOptionsPanel: View {
                             ))
                         }
                         #else
-                        HStack {
-                            Text("字幕延迟")
-                            Spacer()
-                            Button("−0.1 秒") { externalSubtitleOffset = max(-30, externalSubtitleOffset - 0.1) }
-                            Button("归零") { externalSubtitleOffset = 0 }
-                            Button("+0.1 秒") { externalSubtitleOffset = min(30, externalSubtitleOffset + 0.1) }
-                            Text(String(format: "%@%.1f 秒", externalSubtitleOffset >= 0 ? "+" : "", externalSubtitleOffset))
-                                .monospacedDigit()
-                        }
+                        TVValueAdjuster(
+                            title: "字幕延迟",
+                            value: String(format: "%+.1f 秒", externalSubtitleOffset),
+                            onDecrement: { externalSubtitleOffset = max(-30, externalSubtitleOffset - 0.1) },
+                            onIncrement: { externalSubtitleOffset = min(30, externalSubtitleOffset + 0.1) },
+                            onReset: { externalSubtitleOffset = 0 }
+                        )
                         #endif
                     }
                 }
@@ -5534,25 +5778,27 @@ struct PlaybackOptionsPanel: View {
                 }
                 #endif
 
-                if settings.isFullFeatureAccessEnabled {
-                    Section("弹幕来源") {
-                        Button(action: onMatchDanmaku) {
-                            Label("搜索或重新匹配弹幕", systemImage: "text.magnifyingglass")
+                if !tracksOnly {
+                    if settings.isFullFeatureAccessEnabled {
+                        Section("弹幕来源") {
+                            Button(action: onMatchDanmaku) {
+                                Label("搜索或重新匹配弹幕", systemImage: "text.magnifyingglass")
+                            }
+                            #if !os(tvOS)
+                            Button(action: onImportDanmaku) {
+                                Label("导入本地弹幕文件", systemImage: "doc.badge.plus")
+                            }
+                            #endif
                         }
-                        #if !os(tvOS)
-                        Button(action: onImportDanmaku) {
-                            Label("导入本地弹幕文件", systemImage: "doc.badge.plus")
-                        }
-                        #endif
                     }
-                }
 
-                Section("媒体信息") {
-                    LabeledContent("播放路径", value: playbackPathLabel)
-                    LabeledContent("分辨率", value: viewModel.mediaInfo.resolution)
-                    LabeledContent("时长", value: viewModel.mediaInfo.duration)
-                    LabeledContent("来源", value: viewModel.mediaInfo.source)
-                    LabeledContent("弹幕", value: viewModel.danmakuStats.isEmpty ? "尚未加载" : viewModel.danmakuStats)
+                    Section("媒体信息") {
+                        LabeledContent("播放路径", value: playbackPathLabel)
+                        LabeledContent("分辨率", value: viewModel.mediaInfo.resolution)
+                        LabeledContent("时长", value: viewModel.mediaInfo.duration)
+                        LabeledContent("来源", value: viewModel.mediaInfo.source)
+                        LabeledContent("弹幕", value: viewModel.danmakuStats.isEmpty ? "尚未加载" : viewModel.danmakuStats)
+                    }
                 }
             }
             .kanataFormBackground()
@@ -5569,10 +5815,19 @@ struct PlaybackOptionsPanel: View {
             }
             .background(KanataTheme.background.opacity(0.96))
             #if os(tvOS)
+            .onExitCommand(perform: closePanel)
             .onAppear(perform: focusInitialSubtitleEntry)
             #endif
     }
     }
+
+    #if os(tvOS)
+    /// 对没有语言标记的系统音轨提供中文名称。
+    private func audioTitle(_ title: String?) -> String {
+        guard let title else { return "自动" }
+        return title.lowercased() == "unknown language" ? "未标注语言" : title
+    }
+    #endif
 
     /// 字幕按钮打开设置时把电视焦点送到字幕中心，系统随焦点滚动至对应分区。
     private func focusInitialSubtitleEntry() {

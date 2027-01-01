@@ -374,6 +374,7 @@ private struct KanataFloatingSurface: ViewModifier {
 /// 电视设置使用固定内边距的分组滚动布局，避免系统 Form 随焦点横移和放大。
 struct KanataSettingsForm<Content: View>: View {
     var initialScrollTarget: String? = nil
+    var playerPanel = false
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -383,18 +384,22 @@ struct KanataSettingsForm<Content: View>: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 28) {
                         ForEach(sections: content) { section in
-                            VStack(alignment: .leading, spacing: 12) {
+                            VStack(alignment: .leading, spacing: playerPanel ? 4 : 12) {
                                 section.header
                                     .font(.system(size: 23, weight: .medium))
                                     .padding(.horizontal, 16)
                                     .foregroundStyle(.secondary)
-                                ForEach(section.content) { row in
-                                    row
-                                        .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 8)
-                                        .background(KanataTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                                VStack(spacing: playerPanel ? 2 : 12) {
+                                    ForEach(section.content) { row in
+                                        row
+                                            .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, playerPanel ? 3 : 8)
+                                            .background(playerPanel ? .clear : KanataTheme.surface, in: RoundedRectangle(cornerRadius: 16))
+                                    }
                                 }
+                                .padding(.vertical, playerPanel ? 8 : 0)
+                                .background(playerPanel ? KanataTheme.surface : .clear, in: RoundedRectangle(cornerRadius: 18))
                                 section.footer
                                     .font(.system(size: 21))
                                     .foregroundStyle(.secondary)
@@ -403,8 +408,8 @@ struct KanataSettingsForm<Content: View>: View {
                         }
                     }
                     .font(.system(size: 27))
-                    .padding(.horizontal, 24)
-                    .padding(.top, 24)
+                    .padding(.horizontal, playerPanel ? 0 : 24)
+                    .padding(.top, playerPanel ? 4 : 24)
                     .padding(.bottom, 100)
                 }
                 .onAppear {

@@ -29,8 +29,8 @@ struct TVPlayerPanelHeader: View {
             .accessibilityLabel("完成")
         }
         .foregroundStyle(.primary)
-        .padding(.horizontal, 30)
-        .padding(.vertical, 22)
+        .padding(.horizontal, 36)
+        .padding(.vertical, 24)
         .onAppear(perform: focusCloseButton)
     }
 
@@ -286,33 +286,47 @@ struct DanmakuSettingsPanel: View {
     @State private var fontOptions = DanmakuFontRegistry.availableFonts()
     @State private var isImportingFont = false
     @State private var fontImportError: String?
+    #if os(tvOS)
+    @FocusState private var displayToggleFocused: Bool
+    #endif
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 #if os(tvOS)
-                TVPlayerPanelHeader(title: "弹幕设置", onClose: closePanel)
+                TVPlayerPanelHeader(title: "弹幕设置", onClose: closePanel, autofocus: false)
                 #endif
-            KanataSettingsForm {
+            KanataSettingsForm(playerPanel: true) {
                 #if os(tvOS)
-                Section("观看时常用") {
+                Section("显示与同步") {
                     Toggle("显示弹幕", isOn: $config.enabled)
+                        .focused($displayToggleFocused)
+                        .task {
+                            await Task.yield()
+                            displayToggleFocused = true
+                        }
                     TVValueAdjuster(
                         title: "同屏上限",
                         value: "\(config.densityLimit) 条",
                         onDecrement: { config.densityLimit = max(25, config.densityLimit - 25) },
                         onIncrement: { config.densityLimit = min(500, config.densityLimit + 25) }
                     )
-                    delayControls
-                    HStack(spacing: 14) {
-                        ForEach([DanmakuDisplayArea.half, .threeQuarters, .full], id: \.self) { area in
-                            Button(area == .half ? "半屏" : area == .threeQuarters ? "3/4 屏" : "全屏") {
-                                config.displayArea = area
-                            }
-                            .buttonStyle(TVDanmakuChoiceButtonStyle(isSelected: config.displayArea == area))
+                    TVValueAdjuster(
+                        title: "弹幕延迟", value: offsetLabel,
+                        onDecrement: {
+                            offset -= TimelineResolver.offsetStep
+                            onOffsetChanged()
+                        },
+                        onIncrement: {
+                            offset += TimelineResolver.offsetStep
+                            onOffsetChanged()
+                        },
+                        onReset: {
+                            offset = 0
+                            onOffsetChanged()
                         }
-                    }
-                    .focusSection()
+                    )
+                    displayAreaPicker
                 }
                 #endif
                 Section("清晰样式") {
@@ -410,14 +424,9 @@ struct DanmakuSettingsPanel: View {
                         Text("\(Int(config.opacity * 100))%").monospacedDigit().frame(width: 50)
                     }
                     #endif
-                    Picker("显示区域", selection: $config.displayArea) {
-                        Text("1/4 屏").tag(DanmakuDisplayArea.quarter)
-                        Text("半屏").tag(DanmakuDisplayArea.half)
-                        Text("3/4 屏").tag(DanmakuDisplayArea.threeQuarters)
-                        Text("全屏").tag(DanmakuDisplayArea.full)
-                        Text("仅顶部").tag(DanmakuDisplayArea.topOnly)
-                        Text("仅底部").tag(DanmakuDisplayArea.bottomOnly)
-                    }
+                    #if !os(tvOS)
+                    displayAreaPicker
+                    #endif
                     #if os(tvOS)
                     TVValueAdjuster(
                         title: "滚动速度",
@@ -521,6 +530,18 @@ struct DanmakuSettingsPanel: View {
             }
             }
             .background(KanataTheme.background.opacity(0.96))
+        }
+    }
+
+    /// 将全部显示范围集中在一个菜单中，避免两组选项状态不一致。
+    private var displayAreaPicker: some View {
+        Picker("显示区域", selection: $config.displayArea) {
+            Text("1/4 屏").tag(DanmakuDisplayArea.quarter)
+            Text("半屏").tag(DanmakuDisplayArea.half)
+            Text("3/4 屏").tag(DanmakuDisplayArea.threeQuarters)
+            Text("全屏").tag(DanmakuDisplayArea.full)
+            Text("仅顶部").tag(DanmakuDisplayArea.topOnly)
+            Text("仅底部").tag(DanmakuDisplayArea.bottomOnly)
         }
     }
 
@@ -713,7 +734,7 @@ private struct TVDanmakuChoiceButtonStyle: ButtonStyle {
     /// - Returns: 高对比度胶囊按钮。
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.headline.weight(.semibold))
+            .font(.system(size: 24, weight: .medium))
             .foregroundStyle(isFocused ? Color.black : Color.white)
             .padding(.horizontal, 24)
             .frame(minHeight: 58)
@@ -740,16 +761,18 @@ private struct TVDanmakuChoiceButtonStyle: ButtonStyle {
 }
 
 /// tvOS 使用可聚焦的加减按钮替代系统未提供的 Slider 与 Stepper。
-private struct TVValueAdjuster: View {
+struct TVValueAdjuster: View {
     let title: String
     let value: String
     let onDecrement: () -> Void
     let onIncrement: () -> Void
+    var onReset: (() -> Void)? = nil
     @FocusState private var focusedAction: Action?
 
     private enum Action: Hashable {
         case decrement
         case increment
+        case reset
     }
 
     var body: some View {
@@ -774,6 +797,14 @@ private struct TVValueAdjuster: View {
             .buttonStyle(TVValueAdjusterButtonStyle())
             .focused($focusedAction, equals: .increment)
             .accessibilityLabel("增大\(title)")
+            if let onReset {
+                Button(action: onReset) {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 52, height: 52)
+                }
+                .buttonStyle(TVValueAdjusterButtonStyle())
+                .focused($focusedAction, equals: .reset)
+                .accessibilityLabel("重置\(title)")
+            }
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 64)
