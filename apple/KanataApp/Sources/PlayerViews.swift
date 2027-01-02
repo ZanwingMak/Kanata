@@ -328,6 +328,18 @@ struct DanmakuSettingsPanel: View {
                     )
                     displayAreaPicker
                 }
+                #else
+                Section {
+                    Toggle("显示弹幕", isOn: $config.enabled)
+                    displayAreaPicker
+                    delayControls
+                    Slider(value: $offset, in: -120...120, step: TimelineResolver.offsetStep)
+                    .accessibilityLabel("弹幕延迟")
+                } header: {
+                    Text("显示与同步")
+                } footer: {
+                    Text("正值让弹幕延后显示，同季其他集会沿用此设置。")
+                }
                 #endif
                 Section("清晰样式") {
                     Button {
@@ -394,22 +406,7 @@ struct DanmakuSettingsPanel: View {
                     #endif
                 }
 
-                #if !os(tvOS)
-                Section("弹幕延迟") {
-                    delayControls
-                    Slider(value: $offset, in: -120...120, step: TimelineResolver.offsetStep) { editing in
-                        if !editing { onOffsetChanged() }
-                    }
-                    Text("正值表示弹幕延后播放。设置会按季记住，同季其他集自动沿用。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                #endif
-
                 Section("显示") {
-                    #if !os(tvOS)
-                    Toggle("显示弹幕", isOn: $config.enabled)
-                    #endif
                     #if os(tvOS)
                     TVValueAdjuster(
                         title: "不透明度",
@@ -423,9 +420,6 @@ struct DanmakuSettingsPanel: View {
                         Slider(value: $config.opacity, in: 0.1...1.0, step: 0.05)
                         Text("\(Int(config.opacity * 100))%").monospacedDigit().frame(width: 50)
                     }
-                    #endif
-                    #if !os(tvOS)
-                    displayAreaPicker
                     #endif
                     #if os(tvOS)
                     TVValueAdjuster(
@@ -546,32 +540,25 @@ struct DanmakuSettingsPanel: View {
     }
 
     /// 播放中直接调整弹幕时间偏移，并保持与现有季级记忆逻辑一致。
+    #if os(iOS)
     private var delayControls: some View {
         HStack {
-            Text(offsetLabel)
-                .monospacedDigit()
-                .frame(width: 80, alignment: .leading)
-            Spacer()
-            Button {
-                offset -= TimelineResolver.offsetStep
-                onOffsetChanged()
-            } label: {
-                Image(systemName: "minus.circle.fill").font(.title2)
+            Stepper(value: $offset, in: -120...120, step: TimelineResolver.offsetStep) {
+                Text("延迟 \(offsetLabel)").monospacedDigit()
             }
+            .onChange(of: offset) { _, _ in onOffsetChanged() }
             Button {
-                offset += TimelineResolver.offsetStep
-                onOffsetChanged()
-            } label: {
-                Image(systemName: "plus.circle.fill").font(.title2)
-            }
-            Button("归零") {
                 offset = 0
-                onOffsetChanged()
+            } label: {
+                Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
             }
-            .font(.footnote)
+            .buttonStyle(.borderless)
+            .disabled(offset == 0)
+            .accessibilityLabel("重置弹幕延迟")
         }
-        .buttonStyle(.plain)
     }
+
+    #endif
 
     /// 根据承载方式关闭系统 Sheet 或 tvOS 右侧抽屉。
     private func closePanel() {

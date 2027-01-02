@@ -7,6 +7,33 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
+/// 使用单调时钟计算长按位移，短片保留精度，长片可跨越多分钟。
+private struct SeekPreview {
+    let origin: Double
+    let duration: Double
+    let direction: Double
+    let started = ProcessInfo.processInfo.systemUptime
+
+    /// 起步精调，随后平滑加速，持续按住四秒后可跨越大片段。
+    var target: Double {
+        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
+        let ramp = min(max(elapsed - 0.6, 0), 3.4)
+        let base = min(20, duration / 15)
+        let peak = min(360, duration / 12)
+        let distance = min(10, duration / 12) + base * elapsed
+            + (peak - base) * (ramp * ramp / 6.8 + max(elapsed - 4, 0))
+        return min(max(origin + direction * distance, 0), duration)
+    }
+}
+
+/// 根据片长提供最多十二个整点，未知时长的直播不提供跳转。
+private func playbackJumpPoints(_ duration: Double) -> [Double] {
+    guard duration.isFinite, duration > 0 else { return [] }
+    let intervals: [Double] = [1, 5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600]
+    let step = intervals.first { duration <= $0 * 12 } ?? ceil(duration / 12)
+    return Array(stride(from: 0, to: duration, by: step))
+}
+
 /// 播放画面的缩放方式。
 enum PlayerScalingMode: String, CaseIterable, Identifiable {
     case fit
@@ -452,25 +479,6 @@ private struct TVSeekHold: UIViewRepresentable {
     }
 }
 
-/// 使用单调时钟计算长按位移，短片保留精度，长片可跨越多分钟。
-private struct TVSeekPreview {
-    let origin: Double
-    let duration: Double
-    let direction: Double
-    let started = ProcessInfo.processInfo.systemUptime
-
-    /// 起步精调，随后平滑加速，持续按住四秒后可跨越大片段。
-    var target: Double {
-        let elapsed = max(0, ProcessInfo.processInfo.systemUptime - started)
-        let ramp = min(max(elapsed - 0.6, 0), 3.4)
-        let base = min(20, duration / 15)
-        let peak = min(360, duration / 12)
-        let distance = min(10, duration / 12) + base * elapsed
-            + (peak - base) * (ramp * ramp / 6.8 + max(elapsed - 4, 0))
-        return min(max(origin + direction * distance, 0), duration)
-    }
-}
-
 /// 把 Siri Remote 触控区的连续平移手势转发给 SwiftUI 时间轴。
 private struct TVRemotePanGestureView: UIViewRepresentable {
     let isEnabled: Bool
@@ -895,12 +903,8 @@ private struct TVPlayerQuickSettingsPanel: View {
         }
     }
 
-    /// 把影片按整秒、整分或整刻钟划成约十个可直接定位的时间点。
-    private var jumpPoints: [Double] {
-        let intervals: [Double] = [1, 5, 10, 30, 60, 120, 300, 600, 900, 1800, 3600]
-        let step = intervals.first { duration <= $0 * 12 } ?? ceil(duration / 12)
-        return Array(stride(from: 0, to: duration, by: step))
-    }
+    /// 与触摸端共用时间点间隔。
+    private var jumpPoints: [Double] { playbackJumpPoints(duration) }
 
     /// 仅下一级有内容的菜单显示箭头，数值与右边缘对齐。
     private func quickMenuLabel(_ title: String, value: String? = nil, symbol: String, opensMenu: Bool = true) -> some View {
@@ -1094,6 +1098,55 @@ private enum TVPlayerFocus: Hashable {
 #endif
 
 #if os(iOS)
+/// 用同一个按钮区分点按与长按，长按识别后取消原来的轻点事件。
+private struct TouchSeekButton: UIViewRepresentable {
+    let forward: Bool
+    let onTap: () -> Void
+    let onHold: () -> Void
+    let onLift: (Bool) -> Void
+
+    /// 让 UIKit 处理滚动手势竞争与系统取消事件，避免松手重复跳转。
+    func makeUIView(context: Context) -> SeekButton {
+        let button = SeekButton(type: .system)
+        button.tintColor = .white
+        button.setPreferredSymbolConfiguration(.init(pointSize: 23, weight: .medium), forImageIn: .normal)
+        button.addTarget(button, action: #selector(SeekButton.tap), for: .touchUpInside)
+        let hold = UILongPressGestureRecognizer(target: button, action: #selector(SeekButton.hold(_:)))
+        hold.minimumPressDuration = 0.36
+        hold.allowableMovement = 18
+        button.addGestureRecognizer(hold)
+        return button
+    }
+
+    /// 更新当前回调、方向与旁白提示。
+    func updateUIView(_ button: SeekButton, context: Context) {
+        button.actions = self
+        button.setImage(UIImage(systemName: forward ? "goforward.10" : "gobackward.10"), for: .normal)
+        button.accessibilityLabel = forward ? "前进 10 秒" : "后退 10 秒"
+        button.accessibilityHint = "长按加速，松开跳转，滑出按钮取消"
+    }
+
+    /// 长按时按指尖与按钮的相对位置决定是否提交。
+    final class SeekButton: UIButton {
+        var actions: TouchSeekButton?
+
+        /// 轻点只执行一次固定步长跳转。
+        @objc func tap() { actions?.onTap() }
+
+        /// 允许少量指尖偏移，滑出或系统打断时取消预览。
+        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
+            let inside = bounds.insetBy(dx: -12, dy: -12).contains(gesture.location(in: self))
+            switch gesture.state {
+            case .began: actions?.onHold()
+            case .changed where !inside: actions?.onLift(false)
+            case .ended: actions?.onLift(inside)
+            case .cancelled: actions?.onLift(false)
+            default: break
+            }
+        }
+    }
+}
+
 /// iPhone 与 iPad 播放画面的连续手势类型。
 private enum PlayerGestureMode {
     case seek
@@ -1153,16 +1206,19 @@ struct PlayerScreen: View {
     @State private var playbackRouteMode = PlaybackRouteMode.automatic
     #if os(tvOS)
     @State private var isShowingTVQuickSettings = false
-    @State private var tvScan: TVSeekPreview?
+    @State private var tvScan: SeekPreview?
     @State private var quickReturn: TVPlayerQuickSettingsPanel.Action?
     @State private var isTVRemoteSeekPending = false
     @State private var lastTVExitCommandDate = Date.distantPast
     @FocusState private var tvFocusedControl: TVPlayerFocus?
     #endif
     #if os(iOS)
+    @State private var touchScan: SeekPreview?
+    @State private var isShowingJumpPoints = false
     @State private var gestureMode: PlayerGestureMode?
     @State private var gestureStartValue: Double = 0
     @State private var isLandscapeFullscreen = false
+    @State private var isWindowExpanded = false
     @State private var isChangingOrientation = false
     #endif
 
@@ -1235,12 +1291,21 @@ struct PlayerScreen: View {
             externalSubtitleOverlay(bottomInset: portrait ? 12 : (isShowingControls ? 112 : 38))
             #endif
 
-            interactionLayer
+            interactionLayer(width: videoWidth)
                 .disabled(isShowingPlaybackPanel || isShowingDanmakuPanel || isShowingPlaylist)
 
             skipSegmentOverlay
+            #if os(iOS)
+            if let touchScan { touchSeekOverlay(touchScan) }
+            #endif
             }
             .frame(width: videoWidth, height: videoHeight)
+            #if os(iOS)
+            .onChange(of: portrait) { _, _ in cancelTouchSeek() }
+            .onChange(of: geometry.size.width >= geometry.size.height) { _, wide in
+                if wide { isWindowExpanded = false }
+            }
+            #endif
             .clipped()
             .position(
                 x: portrait ? geometry.size.width / 2 : (geometry.size.width + geometry.safeAreaInsets.trailing - geometry.safeAreaInsets.leading) / 2,
@@ -1248,7 +1313,7 @@ struct PlayerScreen: View {
             )
 
             if portrait, !isInteractionLocked, !isPlaybackFailed {
-                portraitControls(videoHeight: videoHeight)
+                portraitControls(videoHeight: videoHeight, inlineJump: geometry.size.width >= 650 && geometry.size.height >= 980)
             } else if shouldShowPlayerControls {
                 if isInteractionLocked {
                     lockedControlsLayer
@@ -1306,7 +1371,10 @@ struct PlayerScreen: View {
                     .foregroundStyle(.white)
                     #if os(tvOS)
                     .padding(.trailing, tvPanelInset)
+                    #else
+                    .offset(y: portrait ? 56 + (videoHeight - geometry.size.height) / 2 : 0)
                     #endif
+                    .allowsHitTesting(false)
                     .transition(.opacity)
             }
         }
@@ -1339,6 +1407,20 @@ struct PlayerScreen: View {
         .onChange(of: tvFocusedControl) { _, focus in
             handleTVControlFocusChange(focus)
         }
+        #else
+        .sheet(isPresented: $isShowingJumpPoints, onDismiss: scheduleControlsHide) {
+            jumpPointPanel
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            cancelTouchSeek()
+        }
+        .onChange(of: viewModel.state) { _, state in
+            if state != .ready { cancelTouchSeek() }
+        }
+        .onChange(of: activeItem.id) { _, _ in
+            isShowingJumpPoints = false
+            cancelTouchSeek()
+        }
         #endif
         .kanataStatusBarHidden()
         .interactiveDismissDisabled()
@@ -1358,6 +1440,8 @@ struct PlayerScreen: View {
             subtitleFetchTask?.cancel()
             #if os(tvOS)
             tvScan = nil
+            #else
+            touchScan = nil
             #endif
             viewModel.teardown()
             setIdleTimerDisabled(false)
@@ -1374,11 +1458,13 @@ struct PlayerScreen: View {
                 onOffsetChanged: { showOSD(String(format: "弹幕延迟 %@%.1fs", viewModel.offset >= 0 ? "+" : "", viewModel.offset)) },
                 onDismissPanel: nil
             )
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.fraction(0.62), .large])
+            .presentationDragIndicator(.visible)
         }
         .kanataModal(isPresented: playbackPanelModalBinding) {
             playbackOptionsPanel(onDismissPanel: nil)
-            .presentationDetents([.medium, .large])
+                .presentationDetents([.fraction(0.62), .large])
+                .presentationDragIndicator(.visible)
         }
         .kanataModal(isPresented: playlistModalBinding) {
             PlaylistPicker(
@@ -1641,7 +1727,7 @@ struct PlayerScreen: View {
 
     /// 覆盖在视频与弹幕之上的手势层；控制按钮出现时仍由上层按钮优先响应。
     @ViewBuilder
-    private var interactionLayer: some View {
+    private func interactionLayer(width: CGFloat) -> some View {
         if isInteractionLocked {
             Color.clear
                 .contentShape(Rectangle())
@@ -1683,14 +1769,20 @@ struct PlayerScreen: View {
             #else
             Color.clear
                 .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    togglePlayback()
-                    showOSD(isPlaying ? "播放" : "暂停")
+                .onTapGesture(count: 2) { point in
+                    if point.x < width * 0.3 {
+                        stepTouchSeek(forward: false)
+                    } else if point.x > width * 0.7 {
+                        stepTouchSeek(forward: true)
+                    } else {
+                        togglePlayback()
+                        showOSD(isPlaying ? "播放" : "暂停")
+                    }
                 }
                 .onTapGesture {
                     setControlsVisible(!isShowingControls)
                 }
-                .gesture(playerDragGesture)
+                .gesture(playerDragGesture(width: width))
             #endif
         }
     }
@@ -1720,17 +1812,169 @@ struct PlayerScreen: View {
     }
 
     #if os(iOS)
+    /// 只在解码器已就绪且有有效片长时开放跳转。
+    private var canTouchSeek: Bool {
+        viewModel.state == .ready && viewModel.duration.isFinite && viewModel.duration > 0
+    }
+
+    /// 轻点或双击时以十秒为步长，提示实际跳到的时间。
+    private func stepTouchSeek(forward: Bool) {
+        guard canTouchSeek, touchScan == nil, !isSeeking else { return }
+        commitSeek(to: currentTime + (forward ? 10 : -10))
+        showOSD("\(forward ? "快进" : "后退") · \(timeLabel(currentTime))")
+    }
+
+    /// 方向按钮共享电视端的加速曲线，按住期间不向解码器重复发送请求。
+    private func touchSeekButton(forward: Bool) -> some View {
+        TouchSeekButton(forward: forward, onTap: { stepTouchSeek(forward: forward) }, onHold: {
+            guard canTouchSeek, touchScan == nil, !isSeeking else { return }
+            controlsTask?.cancel()
+            osdTask?.cancel()
+            osdText = nil
+            touchScan = SeekPreview(origin: currentTime, duration: viewModel.duration, direction: forward ? 1 : -1)
+        }, onLift: { commit in
+            guard let scan = touchScan, (scan.direction > 0) == forward else { return }
+            touchScan = nil
+            if commit && canTouchSeek {
+                commitSeek(to: scan.target)
+                showOSD("跳转至 \(timeLabel(currentTime))")
+            } else {
+                showOSD("已取消跳转")
+                scheduleControlsHide()
+            }
+        })
+        .frame(width: 48, height: 48)
+        .disabled(!canTouchSeek)
+        .opacity(canTouchSeek ? 1 : 0.45)
+    }
+
+    /// 切集、离开前台或旋转时丢弃未提交的预览。
+    private func cancelTouchSeek() {
+        touchScan = nil
+        gestureMode = nil
+        if isSeeking {
+            isSeeking = false
+            currentTime = viewModel.currentPlaybackTime
+        }
+        scheduleControlsHide()
+    }
+
+    /// 将长按预览固定在视频内，避免遮住实际按下的按钮。
+    private func touchSeekOverlay(_ scan: SeekPreview) -> some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24)) { _ in
+            let target = scan.target
+            VStack(spacing: 9) {
+                HStack(alignment: .firstTextBaseline) {
+                    Image(systemName: scan.direction > 0 ? "forward.fill" : "backward.fill")
+                    Text(timeLabel(target)).font(.title2.bold())
+                    Spacer()
+                    Text((scan.direction > 0 ? "+" : "−") + timeLabel(abs(target - scan.origin)))
+                }
+                .monospacedDigit()
+                ProgressView(value: target, total: scan.duration).tint(.white)
+                Text("松开跳转，滑出按钮取消").font(.caption)
+            }
+            .foregroundStyle(.white)
+            .padding(16)
+            .frame(maxWidth: 280)
+            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 20))
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// 从横竖屏的同一入口快速选速，保持播放状态。
+    private var touchSpeedMenu: some View {
+        Menu {
+            Picker("播放速度", selection: Binding(get: { viewModel.playbackRate }, set: viewModel.setPlaybackRate)) {
+                ForEach([0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4], id: \.self) { speed in
+                    Text(speed == 1 ? "正常" : "\(speed.formatted())×").tag(speed)
+                }
+            }
+        } label: {
+            Text("\(viewModel.playbackRate.formatted())×")
+                .monospacedDigit().font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 12)
+                .frame(minWidth: 54, minHeight: 44)
+                .background(.white.opacity(0.11), in: Capsule())
+        }
+        .accessibilityLabel("播放速度")
+        .accessibilityValue("\(viewModel.playbackRate.formatted()) 倍")
+    }
+
+    /// 选时期间保留原控制面板，关闭后恢复自动隐藏。
+    private func openJumpPoints() {
+        guard canTouchSeek else { return }
+        controlsTask?.cancel()
+        isShowingJumpPoints = true
+    }
+
+    /// 自适应列数的分段时间表，同时突出当前播放区间。
+    private var jumpPointGrid: some View {
+        let points = playbackJumpPoints(viewModel.duration)
+        let selected = points.last(where: { $0 <= currentTime })
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 94), spacing: 10)], spacing: 10) {
+            ForEach(points, id: \.self) { point in
+                Button {
+                    commitSeek(to: point)
+                    isShowingJumpPoints = false
+                } label: {
+                    Text(timeLabel(point))
+                        .font(.body.monospacedDigit().weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(selected == point ? KanataTheme.accent : Color.primary.opacity(0.07),
+                                    in: RoundedRectangle(cornerRadius: 14))
+                        .foregroundStyle(selected == point ? Color.white : Color.primary)
+                }
+                .accessibilityAddTraits(selected == point ? .isSelected : [])
+            }
+        }
+    }
+
+    /// 在横屏和小窗口中以系统面板呈现时间点。
+    private var jumpPointPanel: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 20) {
+                    HStack {
+                        Text("当前 \(timeLabel(currentTime))")
+                        Spacer()
+                        Text("总时长 \(timeLabel(viewModel.duration))")
+                    }
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    jumpPointGrid
+                }
+                .padding(20)
+            }
+            .navigationTitle("跳转至")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { isShowingJumpPoints = false }
+                }
+            }
+        }
+        .presentationDetents([.height(390), .large])
+        .presentationDragIndicator(.visible)
+    }
+
     /// 横向拖动快进/后退，纵向拖动左侧亮度、右侧音量。
-    private var playerDragGesture: some Gesture {
+    private func playerDragGesture(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 18)
             .onChanged { value in
                 if gestureMode == nil {
+                    guard touchScan == nil else { return }
+                    osdTask?.cancel()
                     controlsTask?.cancel()
                     if abs(value.translation.width) >= abs(value.translation.height) {
+                        guard canTouchSeek else {
+                            scheduleControlsHide()
+                            return
+                        }
                         gestureMode = .seek
                         gestureStartValue = currentTime
                         isSeeking = true
-                    } else if value.startLocation.x < UIScreen.main.bounds.width / 2 {
+                    } else if value.startLocation.x < width / 2 {
                         gestureMode = .brightness
                         gestureStartValue = Double(UIScreen.main.brightness)
                     } else {
@@ -1742,10 +1986,11 @@ struct PlayerScreen: View {
                 case .seek:
                     let span = min(max(viewModel.duration / 8, 30), 300)
                     currentTime = min(
-                        max(gestureStartValue + Double(value.translation.width / 280) * span, 0),
+                        max(gestureStartValue + Double(value.translation.width / max(width, 1)) * span, 0),
                         max(viewModel.duration, 0)
                     )
-                    osdText = "\(value.translation.width >= 0 ? "快进" : "后退") · \(timeLabel(currentTime))"
+                    let delta = currentTime - gestureStartValue
+                    osdText = "\(timeLabel(currentTime))  \(delta >= 0 ? "+" : "−")\(timeLabel(abs(delta)))"
                 case .brightness:
                     let value = min(max(gestureStartValue - Double(value.translation.height / 300), 0.05), 1)
                     UIScreen.main.brightness = CGFloat(value)
@@ -2199,7 +2444,7 @@ struct PlayerScreen: View {
     /// 仅在触控设备竖屏使用独立的视频区与常驻操作区。
     private func usesPortraitLayout(_ size: CGSize) -> Bool {
         #if os(iOS)
-        size.height > size.width
+        size.height > size.width && !isWindowExpanded
         #else
         false
         #endif
@@ -2225,7 +2470,7 @@ struct PlayerScreen: View {
 
     /// 竖屏按观看、信息、进度与操作分区，弹幕和字幕只显示在视频区域。
     @ViewBuilder
-    private func portraitControls(videoHeight: CGFloat) -> some View {
+    private func portraitControls(videoHeight: CGFloat, inlineJump: Bool) -> some View {
         #if os(iOS)
         VStack(spacing: 0) {
             HStack {
@@ -2245,16 +2490,18 @@ struct PlayerScreen: View {
             .frame(height: 56)
             Color.clear.frame(height: videoHeight).allowsHitTesting(false)
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(playerDisplayTitle).font(.title2.bold()).lineLimit(3)
-                        Text([activeItem.sourceName, activeItem.episodeLabel].compactMap { $0 }.joined(separator: " · "))
-                            .font(.subheadline).foregroundStyle(.white.opacity(0.6))
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 14) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(playerDisplayTitle).font(.title2.weight(.semibold)).lineLimit(2)
+                            Text(touchMediaDetail)
+                                .font(.subheadline).foregroundStyle(.white.opacity(0.62)).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        touchSpeedMenu
                     }
                     VStack(spacing: 0) {
-                        Slider(value: $currentTime, in: 0...max(viewModel.duration, 1), onEditingChanged: editPortraitSeek)
-                            .tint(.white)
-                            .accessibilityLabel("播放进度")
+                        touchProgress
                         HStack {
                             Text(timeLabel(currentTime))
                             Spacer()
@@ -2263,43 +2510,85 @@ struct PlayerScreen: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.white.opacity(0.65))
                     }
-                    HStack(spacing: 36) {
-                        Spacer(minLength: 0)
-                        Button { commitSeek(to: currentTime - 10) } label: {
-                            Image(systemName: "gobackward.10").font(.title2).frame(width: 48, height: 48)
+                    HStack(spacing: 0) {
+                        if inlineJump {
+                            Menu {
+                                Picker("睡眠定时器", selection: $sleepMode) {
+                                    ForEach(SleepTimerMode.allCases) { mode in
+                                        Text(mode.title).tag(mode)
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "moon.zzz").frame(width: 44, height: 48)
+                            }
+                            .accessibilityLabel("睡眠定时器")
+                            .accessibilityValue(sleepMode.title)
+                        } else {
+                            Button(action: openJumpPoints) {
+                                Image(systemName: "clock.arrow.circlepath").frame(width: 44, height: 48)
+                            }
+                            .accessibilityLabel("跳转至")
+                            .disabled(!canTouchSeek)
                         }
-                        .accessibilityLabel("后退 10 秒")
+                        Spacer()
+                        touchSeekButton(forward: false)
+                        Spacer()
                         Button(action: togglePlayback) {
                             Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 30, weight: .medium))
-                                .frame(width: 72, height: 72)
-                                .background(.white.opacity(0.12), in: Circle())
+                                .font(.system(size: 25, weight: .semibold))
+                                .foregroundStyle(.black)
+                                .frame(width: 64, height: 64)
+                                .background(.white, in: Circle())
                         }
                         .accessibilityLabel(isPlaying ? "暂停" : "播放")
-                        Button { commitSeek(to: currentTime + 10) } label: {
-                            Image(systemName: "goforward.10").font(.title2).frame(width: 48, height: 48)
+                        Spacer()
+                        touchSeekButton(forward: true)
+                        Spacer()
+                        Button(action: toggleLandscapeFullscreen) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 48)
                         }
-                        .accessibilityLabel("前进 10 秒")
-                        Spacer(minLength: 0)
+                        .accessibilityLabel(isPad ? "窗口内全屏" : "横屏全屏")
                     }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 136), spacing: 12)], spacing: 12) {
+                    .font(.title3)
+                    Text("长按快进或后退可加速")
+                        .font(.caption).foregroundStyle(.white.opacity(0.58))
+                        .frame(maxWidth: .infinity)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 134), spacing: 10)], spacing: 10) {
                         portraitAction("字幕与音轨", symbol: "captions.bubble", action: presentSubtitleOptions)
-                        portraitAction("横屏全屏", symbol: "arrow.up.left.and.arrow.down.right", action: toggleLandscapeFullscreen)
-                        portraitAction(settings.danmakuConfig.enabled ? "弹幕已开启" : "弹幕已关闭", symbol: "text.bubble") {
+                        if items.count > 1 {
+                            portraitAction("分集列表", symbol: "list.number") { isShowingPlaylist = true }
+                        } else {
+                            Menu {
+                                Picker("画面比例", selection: $scalingMode) {
+                                    ForEach(PlayerScalingMode.allCases) { mode in
+                                        Text(mode.title).tag(mode)
+                                    }
+                                }
+                            } label: {
+                                portraitLabel("画面比例", symbol: "aspectratio")
+                            }
+                            .accessibilityValue(scalingMode.title)
+                        }
+                        portraitAction(settings.danmakuConfig.enabled ? "弹幕已开启" : "弹幕已关闭",
+                                       symbol: settings.danmakuConfig.enabled ? "text.bubble.fill" : "text.bubble") {
                             settings.danmakuConfig.enabled.toggle()
                         }
-                        portraitAction("弹幕设置", symbol: "slider.horizontal.3") { isShowingDanmakuPanel = true }
+                        portraitAction("弹幕设置", symbol: "textformat.size") { isShowingDanmakuPanel = true }
                         if settings.isFullFeatureAccessEnabled {
                             portraitAction("匹配弹幕", symbol: "text.magnifyingglass") { viewModel.isShowingCandidates = true }
                         }
-                        if items.count > 1 {
-                            portraitAction("分集列表", symbol: "list.number") { isShowingPlaylist = true }
-                        }
+                    }
+                    if inlineJump && canTouchSeek {
+                        Divider().overlay(.white.opacity(0.09)).padding(.top, 8)
+                        Text("快速跳转").font(.headline)
+                        jumpPointGrid
                     }
                 }
-                .padding(24)
+                .frame(maxWidth: 680)
+                .padding(20)
+                .frame(maxWidth: .infinity)
             }
-            .background(Color(white: 0.045))
+            .background(Color(white: 0.055))
         }
         .buttonStyle(.plain)
         .foregroundStyle(.white)
@@ -2308,19 +2597,42 @@ struct PlayerScreen: View {
     }
 
     #if os(iOS)
+    /// 缺少来源或集数时仍显示可用的媒体信息。
+    private var touchMediaDetail: String {
+        let resolution = viewModel.mediaInfo.resolution
+        return [activeItem.sourceName ?? viewModel.mediaInfo.source,
+                resolution == "未知" ? nil : resolution]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     /// 竖屏快捷按钮保持可读文字和足够触控面积，不把多枚图标挤在一行。
     private func portraitAction(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .font(.subheadline.weight(.medium))
-                .frame(maxWidth: .infinity, minHeight: 52)
-                .padding(.horizontal, 8)
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+        Button(action: action) { portraitLabel(title, symbol: symbol) }
+    }
+
+    /// 让弹出菜单和普通按钮的图标与文字保持对齐。
+    private func portraitLabel(_ title: String, symbol: String) -> some View {
+        Label {
+            Text(title).font(.subheadline.weight(.medium))
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(Color(red: 0.77, green: 0.68, blue: 1))
         }
+        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        .padding(.horizontal, 14)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    /// 横竖屏使用相同的时间轴，未知时长及正在长按时禁用拖动。
+    private var touchProgress: some View {
+        Slider(value: $currentTime, in: 0...(canTouchSeek ? viewModel.duration : 1), onEditingChanged: editTouchSeek)
+            .tint(.white)
+            .disabled(!canTouchSeek || touchScan != nil)
+            .accessibilityLabel("播放进度")
+            .accessibilityValue(timeLabel(currentTime))
     }
 
     /// 拖动时只预览时间，松手后向解码器提交跳转。
-    private func editPortraitSeek(_ editing: Bool) {
+    private func editTouchSeek(_ editing: Bool) {
         if editing {
             isSeeking = true
             pendingSeekTarget = nil
@@ -2331,60 +2643,62 @@ struct PlayerScreen: View {
     }
     #endif
 
+    #if os(iOS)
     /// 触控设备横屏控制层：顶部信息 + 底部进度与按钮。
     private var touchControlsLayer: some View {
         VStack {
             PlayerGlassEffectGroup(spacing: 12) {
                 HStack(alignment: .top) {
-                Button {
-                    handleBack()
-                } label: {
-                    controlSymbol("chevron.left", prominent: false)
-                }
-                .buttonStyle(PlayerControlButtonStyle())
-                #if os(tvOS)
-                .focused($tvFocusedControl, equals: .back)
-                #endif
-                .accessibilityLabel(isFullscreenBackAction ? "退出横屏全屏" : "返回媒体库")
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(playerDisplayTitle)
-                        .font(.headline).lineLimit(1)
-                    if viewModel.currentBinding != nil {
-                        Label(viewModel.episodeAlignment.title, systemImage: viewModel.episodeAlignment.symbol)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(episodeAlignmentColor)
-                            .lineLimit(1)
-                    }
-                    Text(viewModel.danmakuStats)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.72))
-                        .lineLimit(1)
-                }
-                Spacer()
-                #if os(iOS)
-                if settings.isFullFeatureAccessEnabled {
                     Button {
-                        viewModel.isShowingCandidates = true
+                        handleBack()
                     } label: {
-                        controlSymbol("text.magnifyingglass", prominent: false)
+                        controlSymbol("chevron.left", prominent: false)
                     }
                     .buttonStyle(PlayerControlButtonStyle())
-                    .accessibilityLabel("选择弹幕来源")
-                }
-                #endif
-                Button(action: presentPlaybackOptions) {
-                    controlSymbol("ellipsis", prominent: false)
-                }
-                .buttonStyle(PlayerControlButtonStyle())
-                #if os(tvOS)
-                .focused($tvFocusedControl, equals: .more)
-                #endif
-                .accessibilityLabel("更多播放设置")
+                    .accessibilityLabel(isFullscreenBackAction ? "退出全屏" : "返回媒体库")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(playerDisplayTitle)
+                            .font(.headline).lineLimit(1)
+                        if viewModel.currentBinding != nil {
+                            Label(viewModel.episodeAlignment.title, systemImage: viewModel.episodeAlignment.symbol)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(episodeAlignmentColor)
+                                .lineLimit(1)
+                        }
+                        Text(viewModel.danmakuStats)
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.72))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    touchSpeedMenu
+                    Button(action: openJumpPoints) {
+                        controlSymbol("clock.arrow.circlepath", prominent: false)
+                    }
+                    .disabled(!canTouchSeek)
+                    .buttonStyle(PlayerControlButtonStyle())
+                    .accessibilityLabel("跳转至")
+                    Button(action: presentSubtitleOptions) {
+                        controlSymbol("captions.bubble", prominent: false)
+                    }
+                    .buttonStyle(PlayerControlButtonStyle())
+                    .accessibilityLabel("字幕与音轨")
+                    if settings.isFullFeatureAccessEnabled {
+                        Button {
+                            viewModel.isShowingCandidates = true
+                        } label: {
+                            controlSymbol("text.magnifyingglass", prominent: false)
+                        }
+                        .buttonStyle(PlayerControlButtonStyle())
+                        .accessibilityLabel("选择弹幕来源")
+                    }
+                    Button(action: presentPlaybackOptions) {
+                        controlSymbol("ellipsis", prominent: false)
+                    }
+                    .buttonStyle(PlayerControlButtonStyle())
+                    .accessibilityLabel("更多播放设置")
                 }
             }
-            #if os(tvOS)
-            .focusSection()
-            #endif
             .frame(maxWidth: 1660)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, playerControlHorizontalPadding)
@@ -2403,62 +2717,17 @@ struct PlayerScreen: View {
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     Text(timeLabel(currentTime)).font(.caption.monospacedDigit())
-                    #if os(tvOS)
-                    TVSeekBar(
-                        value: currentTime,
-                        duration: max(viewModel.duration, 1),
-                        isPlaying: isPlaying,
-                        isHighlighted: tvFocusedControl == .progress,
-                        onScrubChanged: { target in
-                            isSeeking = true
-                            pendingSeekTarget = nil
-                            controlsTask?.cancel()
-                            currentTime = target
-                        },
-                        onSeek: { target in
-                            currentTime = target
-                            commitSeek(to: target)
-                            showOSD("跳转至 \(timeLabel(target))")
-                            setControlsVisible(true)
-                        },
-                        onMoveUp: { tvFocusedControl = .back },
-                        onMoveDown: { tvFocusedControl = .playPause },
-                        onTogglePlayback: togglePlayback
-                    )
-                    .focused($tvFocusedControl, equals: .progress)
-                    #else
-                    Slider(
-                        value: $currentTime,
-                        in: 0...max(viewModel.duration, 1),
-                        onEditingChanged: { editing in
-                            if editing {
-                                isSeeking = true
-                                pendingSeekTarget = nil
-                                controlsTask?.cancel()
-                            } else {
-                                commitSeek(to: currentTime)
-                            }
-                        }
-                    )
-                    #endif
+                    touchProgress
                     Text(timeLabel(viewModel.duration)).font(.caption.monospacedDigit())
                 }
 
-                #if os(tvOS)
-                playbackControlRow(showAllActions: true, compact: false)
-                    .focusSection()
-                #else
                 PlayerGlassEffectGroup(spacing: 12) {
                     ViewThatFits(in: .horizontal) {
                         playbackControlRow(showAllActions: true, compact: false)
                         playbackControlRow(showAllActions: false, compact: true)
                     }
                 }
-                #endif
             }
-            #if os(tvOS)
-            .focusSection()
-            #endif
             .frame(maxWidth: 1660)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, playerControlHorizontalPadding)
@@ -2478,155 +2747,97 @@ struct PlayerScreen: View {
 
     /// 根据可用宽度生成完整或紧凑的播放器按钮行。
     /// - Parameters:
-    ///   - showAllActions: 是否展示弹幕开关、手动匹配与锁定等次要操作。
+    ///   - showAllActions: 是否展示弹幕开关与锁定等次要操作。
     ///   - compact: 是否使用更小的触控图标尺寸。
     /// - Returns: 不会超出安全宽度的控制按钮行。
     private func playbackControlRow(showAllActions: Bool, compact: Bool) -> some View {
-        #if os(tvOS)
-        let spacing: CGFloat = 22
-        #else
         let spacing: CGFloat = compact ? 6 : 10
-        #endif
         return HStack(spacing: spacing) {
-                    Button {
-                        commitSeek(to: currentTime - 10)
-                        showOSD("后退 10 秒")
-                    } label: {
-                        controlSymbol("gobackward.10", prominent: false, compact: compact)
-                    }
-                    .buttonStyle(PlayerControlButtonStyle())
-                    #if os(tvOS)
-                    .focused($tvFocusedControl, equals: .rewind)
-                    #endif
-                    .accessibilityLabel("后退 10 秒")
-                    if items.count > 1 {
-                        Button {
-                            moveEpisode(by: -1)
-                        } label: {
-                            controlSymbol("backward.end.fill", prominent: false, compact: compact)
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        #if os(tvOS)
-                        .focused($tvFocusedControl, equals: .previousEpisode)
-                        #endif
-                        .disabled(activeIndex == 0)
-                        .accessibilityLabel("上一集")
-                    }
-                    Button {
-                        togglePlayback()
-                    } label: {
-                        controlSymbol(isPlaying ? "pause.fill" : "play.fill", prominent: true, compact: compact)
-                    }
-                    .buttonStyle(PlayerControlButtonStyle(isProminent: true))
-                    #if os(tvOS)
-                    .focused($tvFocusedControl, equals: .playPause)
-                    #endif
-                    .accessibilityLabel(isPlaying ? "暂停" : "播放")
-                    Button {
-                        commitSeek(to: currentTime + 10)
-                        showOSD("前进 10 秒")
-                    } label: {
-                        controlSymbol("goforward.10", prominent: false, compact: compact)
-                    }
-                    .buttonStyle(PlayerControlButtonStyle())
-                    #if os(tvOS)
-                    .focused($tvFocusedControl, equals: .forward)
-                    #endif
-                    .accessibilityLabel("前进 10 秒")
-                    if items.count > 1 {
-                        Button {
-                            moveEpisode(by: 1)
-                        } label: {
-                            controlSymbol("forward.end.fill", prominent: false, compact: compact)
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        #if os(tvOS)
-                        .focused($tvFocusedControl, equals: .nextEpisode)
-                        #endif
-                        .disabled(activeIndex >= items.count - 1)
-                        .accessibilityLabel("下一集")
-                    }
-                    if showAllActions { Spacer() }
-                    if items.count > 1 {
-                        Button {
-                            isShowingPlaylist = true
-                        } label: {
-                            controlSymbol("list.number", prominent: false, compact: compact)
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        #if os(tvOS)
-                        .focused($tvFocusedControl, equals: .playlist)
-                        #endif
-                        .accessibilityLabel("选择分集")
-                    }
-                    if showAllActions {
-                        Button {
-                            settings.danmakuConfig.enabled.toggle()
-                            showOSD(settings.danmakuConfig.enabled ? "弹幕已开启" : "弹幕已关闭")
-                        } label: {
-                            controlSymbol(
-                                settings.danmakuConfig.enabled ? "captions.bubble.fill" : "captions.bubble",
-                                prominent: false,
-                                compact: compact
-                            )
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        #if os(tvOS)
-                        .focused($tvFocusedControl, equals: .danmakuToggle)
-                        #endif
-                        .accessibilityLabel(settings.danmakuConfig.enabled ? "关闭弹幕" : "开启弹幕")
-                    }
-                    Button {
-                        isShowingDanmakuPanel = true
-                    } label: {
-                        controlSymbol("slider.horizontal.3", prominent: false, compact: compact)
-                    }
-                    .buttonStyle(PlayerControlButtonStyle())
-                    #if os(tvOS)
-                    .focused($tvFocusedControl, equals: .danmakuSettings)
-                    #endif
-                    .accessibilityLabel("弹幕设置")
-                    #if os(iOS)
-                    Button {
-                        toggleLandscapeFullscreen()
-                    } label: {
-                        controlSymbol(
-                            isLandscapeFullscreen
-                                ? "arrow.down.right.and.arrow.up.left"
-                                : "arrow.up.left.and.arrow.down.right",
-                            prominent: false,
-                            compact: compact
-                        )
-                    }
-                    .buttonStyle(PlayerControlButtonStyle())
-                    .accessibilityLabel(isLandscapeFullscreen ? "退出横屏全屏" : "横屏全屏")
-                    #endif
-                    if showAllActions {
-                        #if os(tvOS)
-                        if settings.isFullFeatureAccessEnabled {
-                            Button {
-                                viewModel.isShowingCandidates = true
-                            } label: {
-                                controlSymbol("text.magnifyingglass", prominent: false, compact: compact)
-                            }
-                            .buttonStyle(PlayerControlButtonStyle())
-                            .focused($tvFocusedControl, equals: .manualMatch)
-                            .accessibilityLabel("选择弹幕来源")
-                        }
-                        #else
-                        Button {
-                            isInteractionLocked = true
-                            setControlsVisible(true)
-                            showOSD("操作已锁定")
-                        } label: {
-                            controlSymbol("lock.open", prominent: false, compact: compact)
-                        }
-                        .buttonStyle(PlayerControlButtonStyle())
-                        .accessibilityLabel("锁定播放器操作")
-                        #endif
-                    }
+            touchSeekButton(forward: false)
+            if items.count > 1 {
+                Button {
+                    moveEpisode(by: -1)
+                } label: {
+                    controlSymbol("backward.end.fill", prominent: false, compact: compact)
+                }
+                .buttonStyle(PlayerControlButtonStyle())
+                .disabled(activeIndex == 0)
+                .accessibilityLabel("上一集")
+            }
+            Button {
+                togglePlayback()
+            } label: {
+                controlSymbol(isPlaying ? "pause.fill" : "play.fill", prominent: true, compact: compact)
+            }
+            .buttonStyle(PlayerControlButtonStyle(isProminent: true))
+            .accessibilityLabel(isPlaying ? "暂停" : "播放")
+            touchSeekButton(forward: true)
+            if items.count > 1 {
+                Button {
+                    moveEpisode(by: 1)
+                } label: {
+                    controlSymbol("forward.end.fill", prominent: false, compact: compact)
+                }
+                .buttonStyle(PlayerControlButtonStyle())
+                .disabled(activeIndex >= items.count - 1)
+                .accessibilityLabel("下一集")
+            }
+            Spacer(minLength: 0)
+            if items.count > 1 {
+                Button {
+                    isShowingPlaylist = true
+                } label: {
+                    controlSymbol("list.number", prominent: false, compact: compact)
+                }
+                .buttonStyle(PlayerControlButtonStyle())
+                .accessibilityLabel("选择分集")
+            }
+            if showAllActions {
+                Button {
+                    settings.danmakuConfig.enabled.toggle()
+                    showOSD(settings.danmakuConfig.enabled ? "弹幕已开启" : "弹幕已关闭")
+                } label: {
+                    controlSymbol(
+                        settings.danmakuConfig.enabled ? "text.bubble.fill" : "text.bubble",
+                        prominent: false,
+                        compact: compact
+                    )
+                }
+                .buttonStyle(PlayerControlButtonStyle())
+                .accessibilityLabel(settings.danmakuConfig.enabled ? "关闭弹幕" : "开启弹幕")
+            }
+            Button {
+                isShowingDanmakuPanel = true
+            } label: {
+                controlSymbol("slider.horizontal.3", prominent: false, compact: compact)
+            }
+            .buttonStyle(PlayerControlButtonStyle())
+            .accessibilityLabel("弹幕设置")
+            if !isPad || isWindowExpanded {
+                Button(action: toggleLandscapeFullscreen) {
+                    controlSymbol(
+                        isFullscreenBackAction ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                        prominent: false,
+                        compact: compact
+                    )
+                }
+                .buttonStyle(PlayerControlButtonStyle())
+                .accessibilityLabel(isFullscreenBackAction ? "退出全屏" : "横屏全屏")
+            }
+            if showAllActions {
+                Button {
+                    isInteractionLocked = true
+                    setControlsVisible(true)
+                    showOSD("操作已锁定")
+                } label: {
+                    controlSymbol("lock.open", prominent: false, compact: compact)
+                }
+                .buttonStyle(PlayerControlButtonStyle())
+                .accessibilityLabel("锁定播放器操作")
+            }
         }
     }
+    #endif
 
     /// 统一播放器控制按钮的尺寸、材质与高对比度。
     /// - Parameters:
@@ -2645,7 +2856,7 @@ struct PlayerScreen: View {
             )
             .contentShape(RoundedRectangle(cornerRadius: prominent ? 22 : 17, style: .continuous))
         #else
-        let regularSize: CGFloat = compact ? 38 : 44
+        let regularSize: CGFloat = 44
         let primarySize: CGFloat = compact ? 46 : 52
         return Image(systemName: name)
             .font(prominent ? .title2.weight(.semibold) : .body.weight(.semibold))
@@ -2682,7 +2893,7 @@ struct PlayerScreen: View {
         controlsTask?.cancel()
         osdTask?.cancel()
         osdText = nil
-        tvScan = TVSeekPreview(origin: currentTime, duration: viewModel.duration, direction: direction)
+        tvScan = SeekPreview(origin: currentTime, duration: viewModel.duration, direction: direction)
     }
 
     /// 松手只执行一次跳转，保持播放或暂停状态以及原有控件可见性。
@@ -2701,7 +2912,7 @@ struct PlayerScreen: View {
     }
 
     /// 长按过程中显示目标时间、位移和完整时间轴，播放画面继续保持原速。
-    private func tvScanOverlay(_ scan: TVSeekPreview) -> some View {
+    private func tvScanOverlay(_ scan: SeekPreview) -> some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24)) { _ in
             let target = scan.target
             VStack(alignment: .leading, spacing: 20) {
@@ -3490,10 +3701,18 @@ struct PlayerScreen: View {
     }
 
     #if os(iOS)
-    /// 切换横屏全屏状态，并在系统拒绝时恢复按钮状态。
+    /// iPad 的窗口尺寸可以独立于设备方向，不能依赖强制转屏。
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    /// iPad 在当前窗口内切换沉浸布局，iPhone 请求系统旋转。
     private func toggleLandscapeFullscreen() {
+        if isPad {
+            isWindowExpanded.toggle()
+            setControlsVisible(true)
+            return
+        }
         guard !isChangingOrientation else { return }
-        let target = !isLandscapeFullscreen
+        let target = !isFullscreenBackAction
         isChangingOrientation = true
         PlayerOrientationController.requestLandscape(target) { result in
             isChangingOrientation = false
@@ -3516,20 +3735,8 @@ struct PlayerScreen: View {
             return
         }
         #if os(iOS)
-        if isLandscapeFullscreen || PlayerOrientationController.isLandscape() {
-            guard !isChangingOrientation else { return }
-            isChangingOrientation = true
-            PlayerOrientationController.requestLandscape(false) { result in
-                isChangingOrientation = false
-                switch result {
-                case .success:
-                    isLandscapeFullscreen = false
-                    showOSD("已退出横屏全屏")
-                case .failure(let error):
-                    isLandscapeFullscreen = PlayerOrientationController.isLandscape()
-                    danmakuOperationError = "无法退出横屏：\(error.localizedDescription)"
-                }
-            }
+        if isFullscreenBackAction {
+            toggleLandscapeFullscreen()
             return
         }
         viewModel.pause()
@@ -3570,7 +3777,7 @@ struct PlayerScreen: View {
     /// 返回按钮当前是否执行退出全屏动作。
     private var isFullscreenBackAction: Bool {
         #if os(iOS)
-        isLandscapeFullscreen || PlayerOrientationController.isLandscape()
+        isPad ? isWindowExpanded : (isLandscapeFullscreen || PlayerOrientationController.isLandscape())
         #else
         false
         #endif
@@ -3610,6 +3817,8 @@ struct PlayerScreen: View {
               !isShowingPlaybackPanel,
               !isShowingDanmakuPanel,
               !isShowingPlaylist else { return }
+        #else
+        guard touchScan == nil, !isShowingJumpPoints else { return }
         #endif
         controlsTask = Task {
             try? await Task.sleep(for: .seconds(6))
@@ -5489,14 +5698,8 @@ struct PlaybackOptionsPanel: View {
     @FocusState private var routeEntryFocused: Bool
     @FocusState private var subtitleEntryFocused: Bool
 
-    /// 电视的字幕入口单独呈现字幕和音轨，移动端仍使用完整表单。
-    private var tracksOnly: Bool {
-        #if os(tvOS)
-        startsAtSubtitles
-        #else
-        false
-        #endif
-    }
+    /// 从字幕快捷入口进入时只呈现字幕和音轨。
+    private var tracksOnly: Bool { startsAtSubtitles }
 
     var body: some View {
         NavigationStack {
@@ -5504,7 +5707,7 @@ struct PlaybackOptionsPanel: View {
                 #if os(tvOS)
                 TVPlayerPanelHeader(title: tracksOnly ? "字幕与音轨" : "播放设置", onClose: closePanel, autofocus: false)
                 #endif
-            KanataSettingsForm(initialScrollTarget: startsAtSubtitles && !tracksOnly ? "subtitle-center" : nil, playerPanel: true) {
+            KanataSettingsForm(playerPanel: true) {
                 if !tracksOnly {
                     Section("播放") {
                         Menu {
@@ -5522,14 +5725,9 @@ struct PlaybackOptionsPanel: View {
                             }
                         } label: {
                             LabeledContent("播放路径", value: playbackPathLabel)
-                                #if !os(tvOS)
-                                .frame(maxWidth: .infinity, minHeight: 58)
-                                .padding(.horizontal, 14)
-                                #endif
                         }
-                        #if !os(tvOS)
-                        .kanataDirectoryRowStyle(cornerRadius: 12)
-                        .listRowBackground(Color.clear)
+                        #if os(iOS)
+                        .foregroundStyle(.primary)
                         #endif
                         .focused($routeEntryFocused)
                         Menu {
@@ -5546,14 +5744,9 @@ struct PlaybackOptionsPanel: View {
                             }
                         } label: {
                             LabeledContent("播放速度", value: playbackRateLabel(viewModel.playbackRate))
-                                #if !os(tvOS)
-                                .frame(maxWidth: .infinity, minHeight: 58)
-                                .padding(.horizontal, 14)
-                                #endif
                         }
-                        #if !os(tvOS)
-                        .kanataDirectoryRowStyle(cornerRadius: 12)
-                        .listRowBackground(Color.clear)
+                        #if os(iOS)
+                        .foregroundStyle(.primary)
                         #endif
                         #if os(tvOS)
                         Menu {
@@ -5653,7 +5846,7 @@ struct PlaybackOptionsPanel: View {
                             )
                         ) {
                             ForEach(viewModel.audioTracks) { track in
-                                Text(track.title).tag(Optional(track.id))
+                                Text(audioTitle(track.title)).tag(Optional(track.id))
                             }
                         }
                         #endif
@@ -5740,6 +5933,9 @@ struct PlaybackOptionsPanel: View {
                                 externalSubtitleOffset
                             ))
                         }
+                        if externalSubtitleOffset != 0 {
+                            Button("重置字幕延迟") { externalSubtitleOffset = 0 }
+                        }
                         #else
                         TVValueAdjuster(
                             title: "字幕延迟",
@@ -5753,7 +5949,7 @@ struct PlaybackOptionsPanel: View {
                 }
 
                 #if os(iOS)
-                if !viewModel.space.isPrivate {
+                if !tracksOnly, !viewModel.space.isPrivate {
                 Section("输出") {
                     Button {
                         closePanel()
@@ -5803,7 +5999,7 @@ struct PlaybackOptionsPanel: View {
             }
             .kanataFormBackground()
             #if !os(tvOS)
-            .navigationTitle("播放设置")
+            .navigationTitle(tracksOnly ? "字幕与音轨" : "播放设置")
             .kanataInlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -5821,13 +6017,11 @@ struct PlaybackOptionsPanel: View {
     }
     }
 
-    #if os(tvOS)
     /// 对没有语言标记的系统音轨提供中文名称。
     private func audioTitle(_ title: String?) -> String {
         guard let title else { return "自动" }
         return title.lowercased() == "unknown language" ? "未标注语言" : title
     }
-    #endif
 
     /// 字幕按钮打开设置时把电视焦点送到字幕中心，系统随焦点滚动至对应分区。
     private func focusInitialSubtitleEntry() {
